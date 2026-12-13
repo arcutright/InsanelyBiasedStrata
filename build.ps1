@@ -4,6 +4,7 @@ param(
     [string]$Target = "poly",
 
     [string]$CudaArchs = "89",
+    [string]$CudaToolkitDir = "",
     [string]$BuildDir = "build",
     [int]$Jobs = 16
 )
@@ -54,6 +55,31 @@ function Import-MsvcEnv {
             [System.Environment]::SetEnvironmentVariable($k, $v, "Process")
         }
     }
+}
+
+function Find-CudaCompiler {
+    # Resolve nvcc explicitly: CMake caches CMAKE_CUDA_COMPILER in the build dir on the
+    # first configure and never re-detects, and PATH order can pick up an older toolkit
+    # (e.g. v11.8 before v13.x). Prefer -CudaToolkitDir, then CUDACXX, then CUDA_PATH.
+    $candidates = @()
+    if ($CudaToolkitDir) {
+        if (-not (Test-Path $CudaToolkitDir)) { throw "CudaToolkitDir not found: $CudaToolkitDir" }
+        $candidates += (Join-Path $CudaToolkitDir "bin\nvcc.exe")
+    }
+    if ($env:CUDACXX -and (Test-Path $env:CUDACXX)) { $candidates += $env:CUDACXX }
+    if ($env:CUDA_PATH) { $candidates += (Join-Path $env:CUDA_PATH "bin\nvcc.exe") }
+    foreach ($nvcc in $candidates) {
+        if (Test-Path $nvcc) { return [System.IO.Path]::GetFullPath($nvcc) }
+    }
+    return $null
+}
+
+function Get-CachedCudaCompiler([string]$Dir) {
+    $cache = Join-Path $Dir "CMakeCache.txt"
+    if (-not (Test-Path $cache)) { return $null }
+    $line = Select-String -Path $cache -Pattern '^CMAKE_CUDA_COMPILER:.*=(.*)$' | Select-Object -First 1
+    if ($line) { return [System.IO.Path]::GetFullPath(($line.Matches[0].Groups[1].Value -replace "\\", "/")) }
+    return $null
 }
 
 function Run-Checked([string]$Exe, [string[]]$CmdArgs) {
@@ -115,9 +141,22 @@ try {
     $binDir = (Join-Path $RepoRoot "$BuildDir\bin") -replace "\\", "/"
     $buildIk2 = if ($Target -eq "inkling") { "ON" } else { "OFF" }
     $buildDsv41 = if ($Target -eq "build") { "ON" } else { "OFF" }
+
+    $cudaArgs = @()
+    $nvcc = Find-CudaCompiler
+    if ($nvcc) {
+        $cached = Get-CachedCudaCompiler $BuildDir
+        if ($cached -and $cached -ne $nvcc) {
+            Write-Host "Build dir was configured with $cached; reconfiguring to $nvcc."
+        }
+        $v = (& $nvcc --version | Select-String 'release').ToString()
+        Write-Host "Using nvcc: $nvcc ($($v.Trim()))"
+        $cudaArgs += "-DCMAKE_CUDA_COMPILER=$nvcc"
+    }
+
     Run-Checked cmake (@(
         "-S", ".", "-B", $BuildDir
-    ) + $genArgs + @(
+    ) + $genArgs + $cudaArgs + @(
         "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW",
         "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
