@@ -24,6 +24,10 @@ A fork of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) (which 
   - Decode / Speculative Window: **`sm_80+` Tensor-Core (`mma.sync.aligned.m16n8k16.f32.f16.f16.f32`) split-KV MLA kernel** (8 warps/block, 128 splits, vectorized 128-bit `uint4` KV staging, shared-memory `IQ4_NL` LUT with zero constant-cache serialization, 1-step 256-thread softmax, empty-split fast exit; portable scalar fallback for `sm_75`). Keeps LingLoop-8B above **103–106 tok/s even at 120K context** (`1.82×–2.09×` faster than scalar MLA).
 - **Bailing V3 Tool-Calling Chat Template (`tools/bailing_v3.jinja`)**: fixes post-tool-call thinking when OpenAI-compatible clients omit `reasoning_content` on previous assistant tool turns.
 
+## Documentation
+
+[**docs/usage/**](docs/usage/README.md) is the guide index: [building on every platform](docs/usage/build.md), [runtime flags and environment switches](docs/usage/configuration.md), [the HTTP API](docs/usage/http.md), and [benchmarking builds against each other](docs/usage/develop.md). Design notes and measurements for individual features live in [docs/](docs/).
+
 ### What's new: the Phase 4.4 engine back-port (2026-12-11)
 
 The C++ engine work from our [InsanelyBiasedRusty_Strata](https://github.com/tyoung515-svg/InsanelyBiasedRusty_Strata) fork (through its Phase 4.4 merge, plus its `iota_` padding fix) is now in this repo. It brings correctness fixes, the Qwen4 "Turbo" path, and the PolyStrata 4.4 kernels as switches. Every change, its source commit and its measurement are listed in [UPSTREAM.md](UPSTREAM.md#back-port-from-insanelybiasedrusty_strata-branch-backportrusty-44-2026-12-10).
@@ -66,6 +70,9 @@ Resuming a conversation from the prompt-end checkpoint (or from the last generat
 The issue predates this back-port: the previous build does the same, with or without Turbo and `gdn_mma`. It has not yet been measured with teacher-forced KLD. That test is planned, as is a look at whether the prompt-end checkpoint can be made exact.
 
 ### Quick Start (Windows + CUDA)
+
+Build prerequisites, what `build.ps1` auto-detects (toolkit, CUDA archs) and
+why the CUDA architecture matters are covered in [docs/usage/build.md](docs/usage/build.md).
 
 ```powershell
 git clone https://github.com/tyoung515-svg/InsanelyBiasedStrata.git
