@@ -1,0 +1,16 @@
+{
+  "_comment": "Machine config for bench_two_builds.py. Copy, drop the _comment, and fill in your own model path (passed to both the frontend -m and the engine --model; for split GGUF shards pass shard 1). engine_args go after the frontend's -- and default to [--model <model>] when omitted; server_args are unbiased-strata/llama-server options; env is extra environment for the server process (e.g. the STRATA_* switches in the README). All engine flags appear in `strata-poly --help`.",
+  "model": "path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "engine": "strata-poly",
+  "server_args": ["--jinja"],
+  "env": {},
+  "engine_args": [
+    "--model", "path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "--kv", "q8_0",
+    "--max-context", "65536",
+    "--prompt-batch", "256",
+    "--stage-mib", "384",
+    "--vram-reserve-mib", "256",
+    "--conversation-cache-mib", "2048"
+  ]
+}
