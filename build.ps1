@@ -101,6 +101,29 @@ function Run-Checked([string]$Exe, [string[]]$CmdArgs) {
     }
 }
 
+function Write-BuildInfo([string]$Dir, [string]$Nvcc) {
+    # Stamp the bin dir with the checkout it was built from so archived or benched
+    # binaries can identify themselves (tools/archive-build.ps1, bench/bench_two_builds.py).
+    $info = [ordered]@{
+        time_utc    = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ssZ")
+        target      = $Target
+        git_commit  = ""
+        git_short   = ""
+        git_branch  = ""
+        dirty       = $false
+    }
+    try {
+        $info.git_commit = (& git rev-parse HEAD).Trim()
+        $info.git_short  = (& git rev-parse --short HEAD).Trim()
+        $info.git_branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+        $info.dirty      = [bool](& git status --porcelain | Select-Object -First 1)
+    } catch { }
+    $info.cuda_archs = $CudaArchs
+    if ($Nvcc) { $info.nvcc = $Nvcc }
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    $info | ConvertTo-Json | Set-Content -Path (Join-Path $Dir "BUILDINFO.json") -Encoding UTF8
+}
+
 Push-Location $RepoRoot
 try {
     if ($Target -eq "clean") {
@@ -189,6 +212,8 @@ try {
         "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$binDir",
         "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$binDir"
     ))
+
+    Write-BuildInfo (Join-Path $RepoRoot "$BuildDir\bin") $nvcc
 
     switch ($Target) {
         "poly"     { Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata-poly", "unbiased-strata") }
