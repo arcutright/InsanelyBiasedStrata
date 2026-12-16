@@ -3,7 +3,7 @@ param(
     [ValidateSet("frontend", "test", "poly", "gpu-test", "build", "inkling", "clean")]
     [string]$Target = "poly",
 
-    [string]$CudaArchs = "89",
+    [string]$CudaArchs = "",   # "" = auto-detect from the installed GPU(s) (e.g. RTX 5080 -> 120)
     [string]$CudaToolkitDir = "",
     [string]$BuildDir = "build",
     [int]$Jobs = 16
@@ -72,6 +72,18 @@ function Find-CudaCompiler {
         if (Test-Path $nvcc) { return [System.IO.Path]::GetFullPath($nvcc) }
     }
     return $null
+}
+
+function Find-CudaArchs {
+    # nvcc must target the installed GPU's arch: SASS for a foreign arch never runs and
+    # PTX falls back to a driver JIT (slow start, wrong __CUDA_ARCH__ code paths).
+    try {
+        $caps = & nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null |
+            ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^[\d.]+$' } | Select-Object -Unique
+        return (($caps | ForEach-Object { $_ -replace "\.", "" }) -join ";")
+    } catch {
+        return ""
+    }
 }
 
 function Get-CachedCudaCompiler([string]$Dir) {
@@ -145,6 +157,8 @@ try {
     $cudaArgs = @()
     $nvcc = Find-CudaCompiler
     if ($nvcc) {
+        # An explicit -DCMAKE_CUDA_COMPILER makes CMake re-detect even if the build
+        # dir cached a different toolkit, so switching CUDA versions just works.
         $cached = Get-CachedCudaCompiler $BuildDir
         if ($cached -and $cached -ne $nvcc) {
             Write-Host "Build dir was configured with $cached; reconfiguring to $nvcc."
@@ -152,6 +166,11 @@ try {
         $v = (& $nvcc --version | Select-String 'release').ToString()
         Write-Host "Using nvcc: $nvcc ($($v.Trim()))"
         $cudaArgs += "-DCMAKE_CUDA_COMPILER=$nvcc"
+    }
+    if (-not $CudaArchs) { $CudaArchs = Find-CudaArchs }
+    if ($CudaArchs) {
+        Write-Host "CUDA architectures: $CudaArchs"
+        $cudaArgs += "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchs"
     }
 
     Run-Checked cmake (@(
@@ -167,7 +186,6 @@ try {
         "-DSTRATA_BUILD_DSV41=$buildDsv41",
         "-DSTRATA_BUILD_IK2=$buildIk2",
         "-DSTRATA_BUILD_TESTS=OFF",
-        "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchs",
         "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$binDir",
         "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$binDir"
     ))
