@@ -269,9 +269,10 @@ numbers (the model sections name which models they were measured on). The
 | Variable | Default | Effect when changed |
 |---|---|---|
 | `STRATA_QWEN4_TURBO` | on (`=0` off) | Qwen4 fused prefill/decode path: +26-38% decode, 1.9-2.8x prefill. |
-| `STRATA_QWEN4_BELL` | on (`=0` off) | Qwen4 Doorbell MoE: +13-14% decode. If long prefills die with an illegal-access on your card, this is the first switch to try. |
+| `STRATA_QWEN4_BELL` | on (`=0` off) | Qwen4 Doorbell MoE: +13-14% decode. It falls back to the host by itself when `CUDA_LAUNCH_BLOCKING=1`, because a blocking launch cannot wait for the host to answer a ring. |
 | `STRATA_POLY_BELL` | off (`=1` on) | Doorbell MoE on other models (GLM 5.2). |
 | `STRATA_POLY_BELL_MULTI` | on (`=0` off) | Multi-tile doorbell variant (with `--batch`). |
+| `CUDA_LAUNCH_BLOCKING` | unset (`=1` debug) | Not a STRATA switch - CUDA's own. A blocking launch waits inside every launch, so the engines switch off the async handshakes the host cannot answer from one: strata-poly's Qwen4 doorbell falls back to host-routed experts (the engine still answers, slower), and the `strata` engine's verify windows cannot run (it warns and runs without them). Debugging only: it serializes every kernel. |
 | `STRATA_QSA_V3` | on sm_80+ (`=0` off) | QSA tensor-core prefill: +13% at 16k. |
 | `STRATA_GDN_MMA` | on (`=0` off) | GDN tensor-core prefill: +5-6% at 4k. |
 | `STRATA_POLY_MOE_FUSED` | Qwen4 only (`=1` widens) | Fused MoE: +2-3% decode, but it moves numbers on Ling/WebBrain (~1%), so it stays off there. |

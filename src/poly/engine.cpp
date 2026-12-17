@@ -969,7 +969,10 @@ void Engine::shrink_cache(size_t bytes) {
     size_t cut = arena_.mapped;
     for (size_t i = arena_.pieces.size(); i > 0 && arena_.mapped - cut < bytes; --i) cut -= arena_.pieces[i - 1].second;
     settle_swaps();
-    ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");
+    sync_st("the expert cache");   // not a bare st_ sync: a doorbell still ringing waits for the host to
+                                   // answer it, and sync_st() answers it; the sync below then owns the
+                                   // slots (ref PolyStrata b7255beab)
     const size_t ne = (size_t) n_expert_, end = cut > kTail ? cut - kTail : 0;   // kTail stays past the last slot
     struct Held {
         bool keep_full;
@@ -1032,7 +1035,7 @@ void Engine::shrink_cache(size_t bytes) {
         }
         --cached_;
     }
-    ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
+    sync_st("the expert cache");
     vmm_unmap(arena_, cut);
     if (cut > kTail) zero_vram(exp_ + end, kTail);
     exp_at_ = std::min(exp_at_, end);
@@ -1622,7 +1625,7 @@ int Engine::grow_cache(size_t bytes) {
     // As shrink_cache(): a frozen answer's cache does not change under it.
     if (freeze_experts_) return 0;
     settle_swaps();
-    ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
+    sync_st("the expert cache");   // as shrink_cache(): answers a still-ringing doorbell before waiting
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "the expert cache");
     struct Cand {
         int il, e;
@@ -2227,7 +2230,7 @@ void Engine::shared_scratch() {
     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
     const size_t ff = std::max(n, (size_t) kSumRows) * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
     const size_t card_ff =
-        (bell_multi_ && bells()) ? std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_) : ff;
+        n_ff_exp_ > 0 ? std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_) : ff;
     // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
     r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (buf_rows_ >= kStageRows && read_rows_ > rows_ ? 2 : 1) *
               n * n_embd_);
@@ -2341,9 +2344,9 @@ void Engine::alloc() {
         assign_scratch();
     }
 
-    const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
+    const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), d_proj_.n_in, 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
-    const size_t q8_bytes = (bell_multi_ && bells())
+    const size_t q8_bytes = n_ff_exp_ > 0
                                 ? std::max(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256),
                                            (size_t) card_rows() * kernels::native_q8_1_bytes(n_ff_exp_))
                                 : n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256);
@@ -2409,7 +2412,11 @@ void Engine::alloc() {
             scratch_batch_ = (float*) (pbase + at[6]);
             use_scratch(false);
         }
-        const size_t card_rr = (bell_multi_ && bells()) ? std::max(rr, (size_t) card_rows()) : rr;
+        // card_moe() can route n * n_used_ picks onto the card whenever it routes at all (a fully cached
+        // layer qualifies without the doorbell), not only when the multi-row doorbell is on - so the
+        // card's pick buffers must hold card_rows() picks whatever path the call took to get here
+        // (ref PolyStrata cd6855d11).
+        const size_t card_rr = std::max(rr, (size_t) card_rows());
         d_ids_ = (int32_t*) dmalloc(card_rr * sizeof(int32_t), "scratch");
         d_wts_ = (float*) dmalloc(card_rr * sizeof(float), "scratch");
         h_ids_ = (int32_t*) hmalloc(card_rr * sizeof(int32_t), "pinned memory");
@@ -2900,15 +2907,20 @@ bool Engine::card_moe(int n) {
             if (layers_[il].moe && !layers_[il].slot.empty())
                 std::copy(layers_[il].slot.begin(), layers_[il].slot.end(),
                           h_slots_.begin() + (ptrdiff_t) (il * (size_t) n_expert_));
-        ck(cudaMemcpy(d_slots_, h_slots_.data(), h_slots_.size() * sizeof(void*), cudaMemcpyHostToDevice),
-           "expert slots");
+        h2d(d_slots_, h_slots_.data(), h_slots_.size() * sizeof(void*));
         if (d_zslots_) {
             std::vector<void*> z = h_slots_;
             for (void*& p : z)
                 if (!p) p = zero_slot_;
             z.push_back(zero_slot_);
-            ck(cudaMemcpy(d_zslots_, z.data(), z.size() * sizeof(void*), cudaMemcpyHostToDevice), "doorbell slots");
+            h2d(d_zslots_, z.data(), z.size() * sizeof(void*));
         }
+        // Ordered on st_, and after any still-unserved doorbell: a ring that has rung but not been
+        // served is still working through the old table, and shrink_cache() may have unmapped the
+        // slots its entries name. A bare cudaMemcpy on the legacy stream - not ordered against this
+        // engine's streams, per the h2d() comment above - let the swap land under those kernels.
+        // sync_st() answers the ring first, then drains the queue (ref PolyStrata 1a4fabd27, b7255beab).
+        sync_st("expert slots");
     }
     return true;
 }
@@ -3008,8 +3020,14 @@ bool Engine::bell_on(int n) const {
     (void) n;
     return false;
 #else
-    const bool multi_ok = bell_multi_ && n >= 1 && n <= kCpuRows;
-    return (n == 1 || multi_ok) && n * n_used_ <= kBellJobs && h_bell_ && !all_cached() && !split_ && !opt_.dump;
+    // The mailbox cap alone is not enough: bell_on() and card_moe() must agree. A step whose jobs fit
+    // the 128-entry mailbox but not card_rows() has bell_on() true while card_moe() is false, and the
+    // doorbell path the rest of the call then assumes skips exactly the host-side copies that path
+    // reads. So the job count is bounded by the card's rows as well as the mailbox
+    // (ref PolyStrata be771e82e).
+    const bool multi_ok = bell_multi_ && n >= 1 && n <= kCpuRows && n * n_used_ <= card_rows();
+    return (n == 1 || multi_ok) && n * n_used_ <= kBellJobs && n * n_used_ <= card_rows() && h_bell_ &&
+           !all_cached() && !split_ && !opt_.dump;
 #endif
 }
 

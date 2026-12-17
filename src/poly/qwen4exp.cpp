@@ -263,6 +263,18 @@ void Qwen4Exp::load_geometry() {
     if (const char* v = std::getenv("STRATA_QWEN4_BELL"); v && v[0] == '0') {
         bells_on_ = false;
     }
+    // CUDA_LAUNCH_BLOCKING makes every launch block until its kernel ends, so the host could never
+    // queue a ring and then answer it from a later call: the card's wait and the host's launch would
+    // hang each other. With blocking launches the routed experts stay on the host instead of ringing
+    // (ref PolyStrata 8058c03c5).
+    if (bells_on_ && turbo_) {
+        const char* v = std::getenv("CUDA_LAUNCH_BLOCKING");
+        if (v && v[0] == '1') {
+            std::fprintf(stderr, "strata-poly: CUDA_LAUNCH_BLOCKING=1: the doorbell cannot work with blocking "
+                                 "launches, so the routed experts stay on the host (STRATA_QWEN4_BELL is ignored)\n");
+            bells_on_ = false;
+        }
+    }
 }
 
 void Qwen4Exp::load_head() {
