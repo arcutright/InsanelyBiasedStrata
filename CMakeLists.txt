@@ -2028,17 +2028,18 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
              iq4_xs)
     list(APPEND _strata_poly_mmq_instances ${_strata_mmq}/template-instances/mmq-instance-${_t}.cu)
   endforeach()
-  # MXFP4: on RTX 50 llama.cpp's tiles use the FP4 MMA with block scales, which exists only in the arch-specific
-  # target, so on CUDA its instance alone is built with 12x -> 12xa, as Strata's W4A4 unit is.  A Blackwell other
-  # than 12.0 has no image of it, and Mmq::fits() leaves MXFP4 out there.
+  # MXFP4 and NVFP4: on RTX 50 llama.cpp's tiles use the FP4 MMA with block scales, which exists only in the
+  # arch-specific target, so on CUDA their instances alone are built with 12x -> 12xa, as Strata's W4A4 unit is.
+  # A Blackwell other than 12.0 has no image of it, and Mmq::fits() leaves them out there.
   set(_strata_poly_mxfp4 ${_strata_mmq}/template-instances/mmq-instance-mxfp4.cu)
+  set(_strata_poly_nvfp4 ${_strata_mmq}/template-instances/mmq-instance-nvfp4.cu)
   if(STRATA_ENABLE_HIP)
-    list(APPEND _strata_poly_mmq_instances ${_strata_poly_mxfp4})
+    list(APPEND _strata_poly_mmq_instances ${_strata_poly_mxfp4} ${_strata_poly_nvfp4})
   else()
     set(_strata_poly_fp4_archs ${CMAKE_CUDA_ARCHITECTURES})
     list(TRANSFORM _strata_poly_fp4_archs REPLACE "^(12[0-9])$" "\\1a")
     list(TRANSFORM _strata_poly_fp4_archs REPLACE "^(12[0-9])-(real|virtual)$" "\\1a-\\2")
-    add_library(strata_poly_mmq_mxfp4 OBJECT ${_strata_poly_mxfp4})
+    add_library(strata_poly_mmq_mxfp4 OBJECT ${_strata_poly_mxfp4} ${_strata_poly_nvfp4})
     set_target_properties(strata_poly_mmq_mxfp4 PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_fp4_archs}")
     target_include_directories(strata_poly_mmq_mxfp4 PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq})
     target_compile_options(strata_poly_mmq_mxfp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
