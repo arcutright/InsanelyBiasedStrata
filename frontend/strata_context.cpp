@@ -6,6 +6,7 @@
 #include "strata_context.hpp"
 #include "engine.hpp"
 #include "basalt_vocab.hpp"
+#include "strata/artifact/basalt_reader.hpp"
 #include "hy4_vocab.hpp"
 #include "inkling.hpp"
 #ifdef STRATA_INKLING_PACK
@@ -36,6 +37,9 @@
 #include <cinttypes>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <chrono>
@@ -258,6 +262,7 @@ struct strata_context_impl {
     std::string              swap_worker;           // the worker's executable; empty: no swap
     std::string              swap_vocab;            // a GGUF whose vocabulary the worker's llama.cpp reads
     std::string              swap_mmproj;
+    std::string              mmproj_temp;           // a pack's vision/mmproj written out for mtmd; removed at shutdown
     int                      swap_mib = 1280;
     int                      swap_idle_s = 120;
     int                      swap_max_tokens = 0, swap_min_tokens = 0; // what mctx was given: the same rows from both
@@ -516,11 +521,42 @@ struct strata_context_impl {
     bool init_vision(const common_params & p, std::string & err) {
         int32_t proj_width = 0;
         std::string projector_type;
+        // A pack keeps its projector as a whole GGUF in the vision/mmproj section.  The two key reads below
+        // use that mapping in place (gguf_init_from_buffer); mtmd is path-only, so the section is written to
+        // a temp file once for the encoder and removed at shutdown.
+        std::string mmproj_path = p.mmproj.path;
+        const uint8_t * mmproj_data = nullptr;
+        size_t mmproj_size = 0;
+        std::unique_ptr<strata::BasaltFile> pack;
+        if (is_basalt_pack(p.model.path)) {
+            pack = std::make_unique<strata::BasaltFile>(p.model.path);
+            const strata::BasaltSection * sec = pack->section("vision/mmproj");
+            if (!sec) {
+                err = "the pack has no vision/mmproj section: " + p.model.path;
+                return false;
+            }
+            mmproj_data = pack->tensor_at(sec->part, sec->offset, sec->size, "vision/mmproj");
+            mmproj_size = sec->size;
+            const std::string temp = (std::filesystem::temp_directory_path() /
+                                      ("strata-mmproj-" + std::to_string((unsigned) std::hash<std::string>{}(p.model.path)) +
+                                       ".gguf")).string();
+            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            out.write((const char *) mmproj_data, (std::streamsize) mmproj_size);
+            out.close();
+            if (!out) {
+                err = "cannot write the projector to " + temp;
+                return false;
+            }
+            mmproj_temp = temp;
+            mmproj_path = temp;
+        }
         {
             gguf_init_params gp{ /* no_alloc */ true, /* ctx */ nullptr };
-            gguf_context * gg = gguf_init_from_file(p.mmproj.path.c_str(), gp);
+            gguf_context * gg = mmproj_data
+                                    ? gguf_init_from_buffer(mmproj_data, mmproj_size, gp)
+                                    : gguf_init_from_file(mmproj_path.c_str(), gp);
             if (gg == nullptr) {
-                err = "cannot read the projector file " + p.mmproj.path;
+                err = "cannot read the projector file " + mmproj_path;
                 return false;
             }
             const int64_t k = gguf_find_key(gg, "clip.vision.projection_dim");
@@ -534,7 +570,7 @@ struct strata_context_impl {
             gguf_free(gg);
         }
         if (proj_width <= 0) {
-            err = "the projector file has no clip.vision.projection_dim: " + p.mmproj.path;
+            err = "the projector file has no clip.vision.projection_dim: " + mmproj_path;
             return false;
         }
         // the vocab-only model has no hparams; the embedding width comes from the GGUF's metadata
@@ -543,6 +579,16 @@ struct strata_context_impl {
         if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof arch) > 0 &&
             llama_model_meta_val_str(model, (std::string(arch) + ".embedding_length").c_str(), val, sizeof val) > 0) {
             want = std::atoi(val);
+        }
+        if (want <= 0 && pack) {
+            // a pack carries the source GGUF's metadata in its meta section; read the real architecture and
+            // embedding_length from there
+            const strata::MetaValue * a = pack->get("general.architecture");
+            if (a && a->type == strata::MetaType::STRING) {
+                snprintf(arch, sizeof arch, "%s", a->s.c_str());
+                const strata::MetaValue * e = pack->get(std::string(arch) + ".embedding_length");
+                if (e) want = (int32_t) e->u;
+            }
         }
         if (want <= 0) {
             // Vocab-only fallback overrides general.architecture to "llama" for architectures unknown to llama.cpp
@@ -576,7 +622,7 @@ struct strata_context_impl {
         }
         if (proj_width != want) {
             err = string_format("the projector writes rows of %d values but the model's embedding width is %d: %s is not this model's mmproj",
-                                proj_width, want, p.mmproj.path.c_str());
+                                proj_width, want, mmproj_path.c_str());
             return false;
         }
         const bool inkling = std::string_view(arch) == "inkling2" || std::string_view(arch) == "inkling2_loop";
@@ -619,16 +665,16 @@ struct strata_context_impl {
         if (p.image_min_tokens > 0) {
             cp.image_min_tokens = p.image_min_tokens;
         }
-        mctx = mtmd_init_from_file(p.mmproj.path.c_str(), model, cp);
+        mctx = mtmd_init_from_file(mmproj_path.c_str(), model, cp);
         if (mctx == nullptr || !mtmd_support_vision(mctx)) {
             if (mctx) { mtmd_free(mctx); mctx = nullptr; }
-            err = "cannot load the vision encoder " + p.mmproj.path;
+            err = "cannot load the vision encoder " + mmproj_path;
             return false;
         }
         vision_width = proj_width;
         image_pad_id = pad[0];
         p_mmproj_gpu = p.mmproj_use_gpu;
-        swap_mmproj     = p.mmproj.path;
+        swap_mmproj     = mmproj_path;
         swap_max_tokens = cp.image_max_tokens;
         swap_min_tokens = p.image_min_tokens > 0 ? p.image_min_tokens : 0;
         if (!swap_worker.empty()) {
@@ -636,7 +682,7 @@ struct strata_context_impl {
                     "(given back after %d s without one)\n", swap_worker.c_str(), swap_mib, swap_idle_s);
         }
         LOG_INF("vision: %s, rows of %d, encoder on the %s (%d CPU threads), at most %d rows a picture, image_pad=%d\n",
-                p.mmproj.path.c_str(), vision_width, cp.use_gpu ? "GPU" : "CPU", cp.n_threads, cp.image_max_tokens, image_pad_id);
+                mmproj_path.c_str(), vision_width, cp.use_gpu ? "GPU" : "CPU", cp.n_threads, cp.image_max_tokens, image_pad_id);
         LOG_INF("vision: the rows of the last %zu pictures (%zu MiB at most) are kept for the turns that resend them\n",
                 pictures.max_entries(), pictures.max_bytes() >> 20);
         return true;
@@ -1844,6 +1890,11 @@ void strata_context::terminate() {
     if (impl->mctx) {
         mtmd_free(impl->mctx);
         impl->mctx = nullptr;
+    }
+    if (!impl->mmproj_temp.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(impl->mmproj_temp, ec);
+        impl->mmproj_temp.clear();
     }
     if (impl->model) {
         llama_model_free(impl->model);
