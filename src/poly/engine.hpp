@@ -139,10 +139,26 @@ struct Layer {
     const uint8_t* exp_down = nullptr;
     uint32_t gu_type = 0, d_type = 0;
     size_t gu_bytes = 0, d_bytes = 0;  ///< one expert's gate (or up), and its down
+    size_t up_bytes = 0;               ///< one expert's up when its type differs from the gate's (v7)
     size_t gu_stride = 0;              ///< from an expert's gate to the next one's: twice gu_bytes in a file that
                                        ///< keeps an expert's gate and up in one tensor
     size_t d_stride = 0;               ///< from an expert's down to the next one's: d_bytes, unless the file keeps
                                        ///< an expert's gate | up | down in one blob, as a .basalt pack does
+    // a v8 pack's experts are packed tight, each with its own types and size: the per-expert offsets from the
+    // layer's start and the per-expert role sizes, null when every expert of the layer is uniform
+    const uint64_t *ex_gu_off = nullptr, *ex_up_off = nullptr, *ex_d_off = nullptr;
+    const uint64_t *ex_gu_bytes = nullptr, *ex_up_bytes = nullptr, *ex_d_bytes = nullptr;
+    std::vector<uint64_t> ex_gu_b, ex_up_b, ex_d_b, ex_up_o, ex_d_o;   ///< the v8 tables the pointers above read
+    uint64_t g_off(size_t e) const { return ex_gu_off ? ex_gu_off[e] : (uint64_t) e * gu_stride; }
+    uint64_t u_off(size_t e) const { return ex_up_off ? ex_up_off[e] : (uint64_t) e * gu_stride; }
+    uint64_t d_off(size_t e) const { return ex_d_off ? ex_d_off[e] : (uint64_t) e * d_stride; }
+    size_t g_bytes(size_t e) const { return ex_gu_bytes ? (size_t) ex_gu_bytes[e] : gu_bytes; }
+    size_t u_bytes(size_t e) const { return ex_up_bytes ? (size_t) ex_up_bytes[e] : up_bytes; }
+    size_t d_bytes_of(size_t e) const { return ex_d_bytes ? (size_t) ex_d_bytes[e] : d_bytes; }
+    size_t e_bytes(size_t e) const {
+        return ex_gu_off ? g_bytes(e) + u_bytes(e) + d_bytes_of(e) : 2 * gu_bytes + d_bytes;
+    }
+    size_t exp_max = 0;   ///< the widest expert's whole blob, for slots and staging that size one expert
     std::vector<uint8_t*> slot;        ///< per expert: gate | up | down in VRAM, or null
     size_t slot_bytes = 0;             ///< from a slot of the layer to the one behind it: whole blocks of both types
     std::vector<int32_t> ahead;        ///< experts a full prompt batch stages before it routes

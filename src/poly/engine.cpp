@@ -1159,32 +1159,78 @@ void Engine::load_moe(int il, bool shared) {
         if (e->n_expert != (uint32_t) n_expert_)
             throw std::runtime_error(blk(il, "experts") + ": the pack has " + std::to_string(e->n_expert) +
                                      " experts, the model " + std::to_string(n_expert_));
-        int be = 0, bb = 0, de = 0, db = 0;
+        const uint32_t up_t = e->up_type ? e->up_type : e->gu_type;
+        int be = 0, bb = 0, de = 0, db = 0, ue = 0, ub = 0;
         if (!block_geometry(e->gu_type, be, bb))
             throw std::runtime_error(blk(il, "experts") + ": expert type " + std::to_string(e->gu_type) +
                                      " is not one this engine can read");
         if (!block_geometry(e->d_type, de, db))
             throw std::runtime_error(blk(il, "experts") + ": expert type " + std::to_string(e->d_type) +
                                      " is not one this engine can read");
+        if (!block_geometry(up_t, ue, ub))
+            throw std::runtime_error(blk(il, "experts") + ": expert type " + std::to_string(up_t) +
+                                     " is not one this engine can read");
         const uint64_t gu_elems = (uint64_t) n_embd_ * (uint64_t) n_ff_exp_;
         const uint64_t d_elems = (uint64_t) n_ff_exp_ * (uint64_t) n_embd_;
-        if (gu_elems % (uint64_t) be || d_elems % (uint64_t) de)
+        if (gu_elems % (uint64_t) be || d_elems % (uint64_t) de || gu_elems % (uint64_t) ue)
             throw std::runtime_error(blk(il, "experts") + ": a row is not whole blocks of the expert types");
         L.gu_type = e->gu_type;
         L.d_type = e->d_type;
         L.gu_bytes = (size_t) (gu_elems / (uint64_t) be) * (size_t) bb;
+        L.up_bytes = (size_t) (gu_elems / (uint64_t) ue) * (size_t) ub;
         L.d_bytes = (size_t) (d_elems / (uint64_t) de) * (size_t) db;
-        if (e->blob_bytes != 2 * L.gu_bytes + L.d_bytes)
-            throw std::runtime_error("layer " + std::to_string(il) + "'s experts are " +
-                                     std::to_string(e->blob_bytes) + " bytes each, but its gate, up and down at " +
-                                     strata::ggml_type_name(e->gu_type) + " and " + strata::ggml_type_name(e->d_type) +
-                                     " are " +
-                                     std::to_string(2 * L.gu_bytes + L.d_bytes) + " bytes");
+        // an NVFP4 blob ends in FP32 {s_gate, s_up, s_down, 0}, sixteen bytes inside blob_bytes
+        const uint64_t tail = (e->gu_type == 40 || e->d_type == 40 || up_t == 40) ? 16 : 0;
         L.exp_gate = b->tensor_at(e->part, e->offset, e->blob_bytes * (uint64_t) e->n_expert,
                                   blk(il, "experts").c_str());
-        L.exp_up = L.exp_gate + L.gu_bytes;
-        L.exp_down = L.exp_gate + 2 * L.gu_bytes;
+        if (e->per_expert) {
+            // a v8 pack packs each expert tight, with its own types: the per-expert offsets from the
+            // layer's start and the per-expert role sizes, and every role's base is the layer's start.
+            // The card's kernels take one down offset per layer, so a layer whose experts differ in
+            // size is named rather than run wrong.
+            for (uint32_t k = 1; k < e->n_expert; ++k)
+                if (e->ex_blob[k] != e->ex_blob[0] || e->ex_gu[k] != e->ex_gu[0] || e->ex_d[k] != e->ex_d[0] ||
+                    e->ex_up[k] != e->ex_up[0])
+                    throw std::runtime_error("layer " + std::to_string(il) +
+                                             "'s experts are packed per expert at differing sizes; this engine "
+                                             "runs v5 to v7 and v8 packs whose experts are all one size");
+            L.ex_gu_off = e->ex_off.data();
+            L.ex_gu_b.assign(e->n_expert, 0);
+            L.ex_up_b.assign(e->n_expert, 0);
+            L.ex_d_b.assign(e->n_expert, 0);
+            L.ex_up_o.assign(e->n_expert, 0);
+            L.ex_d_o.assign(e->n_expert, 0);
+            for (uint32_t k = 0; k < e->n_expert; ++k) {
+                int gbe = 0, gbb = 0, uue = 0, uub = 0, dde = 0, ddb = 0;
+                if (!block_geometry(e->ex_gu[k], gbe, gbb) || !block_geometry(e->ex_up[k], uue, uub) ||
+                    !block_geometry(e->ex_d[k], dde, ddb))
+                    throw std::runtime_error(blk(il, "experts") + ": expert " + std::to_string(k) +
+                                             "'s types are not ones this engine can read");
+                L.ex_gu_b[k] = (gu_elems / (uint64_t) gbe) * (uint64_t) gbb;
+                L.ex_up_b[k] = (gu_elems / (uint64_t) uue) * (uint64_t) uub;
+                L.ex_d_b[k] = (d_elems / (uint64_t) dde) * (uint64_t) ddb;
+                L.ex_up_o[k] = e->ex_off[k] + L.ex_gu_b[k];
+                L.ex_d_o[k] = L.ex_up_o[k] + L.ex_up_b[k];
+            }
+            L.ex_up_off = L.ex_up_o.data();
+            L.ex_d_off = L.ex_d_o.data();
+            L.ex_gu_bytes = L.ex_gu_b.data();
+            L.ex_up_bytes = L.ex_up_b.data();
+            L.ex_d_bytes = L.ex_d_b.data();
+            L.exp_up = L.exp_gate;
+            L.exp_down = L.exp_gate;
+        } else {
+            if (e->blob_bytes != L.gu_bytes + L.up_bytes + L.d_bytes + tail)
+                throw std::runtime_error("layer " + std::to_string(il) + "'s experts are " +
+                                         std::to_string(e->blob_bytes) + " bytes each, but its gate, up and down at " +
+                                         strata::ggml_type_name(e->gu_type) + ", " + strata::ggml_type_name(up_t) +
+                                         " and " + strata::ggml_type_name(e->d_type) + " are " +
+                                         std::to_string(L.gu_bytes + L.up_bytes + L.d_bytes + tail) + " bytes");
+            L.exp_up = L.exp_gate + L.gu_bytes;
+            L.exp_down = L.exp_gate + L.gu_bytes + L.up_bytes;
+        }
         L.gu_stride = L.d_stride = e->blob_bytes;
+        L.exp_max = e->blob_bytes;
     } else {
         auto exps = [&](const char* n, int64_t n_in, int64_t rows) -> const TensorInfo& {
             const TensorInfo* t = tensor(il, n);
@@ -1219,6 +1265,7 @@ void Engine::load_moe(int il, bool shared) {
             L.exp_up = home(tu).data(tu);
         }
         L.d_stride = L.d_bytes;
+        L.exp_max = 2 * L.gu_bytes + L.d_bytes;
     }
     std::string err;
     if (!cpu_expert_types_ok((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, err))
@@ -1446,7 +1493,7 @@ void Engine::fill_expert_cache() {
         const size_t unit = std::lcm(std::lcm(ggml_type_size((ggml_type) L.gu_type),
                                               ggml_type_size((ggml_type) L.d_type)),
                                      size_t(8));
-        const size_t bytes = (2 * L.gu_bytes + L.d_bytes + kTail + unit - 1) / unit * unit;
+        const size_t bytes = (L.exp_max + kTail + unit - 1) / unit * unit;
         L.slot_bytes = bytes;
         if (draft_ && il == n_layer_) mtp_bytes = (size_t) n_expert_ * bytes;
         if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) sizes.push_back(bytes);
@@ -1515,9 +1562,9 @@ void Engine::fill_expert_cache() {
         uint8_t* s = exp_ + exp_at_;
         exp_at_ += c.bytes;
         const size_t e = (size_t) c.e;
-        h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-        h2d(s + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-        h2d(s + 2 * L.gu_bytes, L.exp_down + e * L.d_stride, L.d_bytes);
+        h2d(s, L.exp_gate + L.g_off(e), L.g_bytes(e));
+        h2d(s + L.g_bytes(e), L.exp_up + L.u_off(e), L.g_bytes(e));
+        h2d(s + L.g_bytes(e) + L.u_bytes(e), L.exp_down + L.d_off(e), L.d_bytes_of(e));
         L.slot[e] = s;
         ++cached_;
     }
@@ -1719,7 +1766,7 @@ int Engine::grow_cache(size_t bytes) {
             size_t batch_bytes = 0, tj = ti;
             while (tj < taken.size()) {
                 const Layer& L = layers_[(size_t) taken[tj].il];
-                const size_t eb = 2 * L.gu_bytes + L.d_bytes;
+                const size_t eb = L.exp_max;
                 if (tj > ti && batch_bytes + eb > chunk_bytes_) break;
                 batch_bytes += eb;
                 ++tj;
@@ -1734,7 +1781,7 @@ int Engine::grow_cache(size_t bytes) {
             for (size_t k = 0; k < cnt; ++k) {
                 off[k] = cur_off;
                 const Layer& L = layers_[(size_t) taken[ti + k].il];
-                cur_off += 2 * L.gu_bytes + L.d_bytes;
+                cur_off += L.exp_max;
             }
             workers_->run((int) (3 * cnt), [&](int idx) {
                 const size_t k = (size_t) idx / 3;
@@ -1742,16 +1789,16 @@ int Engine::grow_cache(size_t bytes) {
                 const Layer& L = layers_[(size_t) c.il];
                 const size_t e = (size_t) c.e;
                 uint8_t* dst = h + off[k];
-                if (idx % 3 == 0) put(dst, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-                else if (idx % 3 == 1) put(dst + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-                else put(dst + 2 * L.gu_bytes, L.exp_down + e * L.d_stride, L.d_bytes);
+                if (idx % 3 == 0) put(dst, L.exp_gate + L.g_off(e), L.g_bytes(e));
+                else if (idx % 3 == 1) put(dst + L.g_bytes(e), L.exp_up + L.u_off(e), L.g_bytes(e));
+                else put(dst + L.g_bytes(e) + L.u_bytes(e), L.exp_down + L.d_off(e), L.d_bytes_of(e));
             });
             for (size_t k = 0; k < cnt; ++k) {
                 const Cand& c = taken[ti + k];
                 Layer& L = layers_[(size_t) c.il];
                 uint8_t* s = exp_ + exp_at_;
                 exp_at_ += L.slot_bytes;
-                const size_t eb = 2 * L.gu_bytes + L.d_bytes;
+                const size_t eb = L.exp_max;
                 ck(cudaMemcpyAsync(s, h + off[k], eb, cudaMemcpyHostToDevice, cs(st_)), "the expert cache");
                 L.slot[(size_t) c.e] = s;
                 ++cached_;
@@ -1767,9 +1814,9 @@ int Engine::grow_cache(size_t bytes) {
             uint8_t* s = exp_ + exp_at_;
             exp_at_ += L.slot_bytes;
             const size_t e = (size_t) c.e;
-            h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-            h2d(s + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-            h2d(s + 2 * L.gu_bytes, L.exp_down + e * L.d_stride, L.d_bytes);
+            h2d(s, L.exp_gate + L.g_off(e), L.g_bytes(e));
+            h2d(s + L.g_bytes(e), L.exp_up + L.u_off(e), L.g_bytes(e));
+            h2d(s + L.g_bytes(e) + L.u_bytes(e), L.exp_down + L.d_off(e), L.d_bytes_of(e));
             L.slot[e] = s;
             ++cached_;
         }
@@ -1884,7 +1931,7 @@ void Engine::plan_ahead(Layer& L, int il) {
         const int64_t* used = prior_.data() + (size_t) il * n_expert_;
         std::stable_sort(L.ahead.begin(), L.ahead.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
     }
-    L.ahead.resize(std::min(L.ahead.size(), stage_bytes_ / (2 * L.gu_bytes + L.d_bytes)));
+    L.ahead.resize(std::min(L.ahead.size(), stage_bytes_ / L.exp_max));
 }
 
 // The follower: an asked-for expert goes from the mapped file to its pinned buffer, and from there to its slot.
@@ -1902,17 +1949,18 @@ void Engine::follow_loop() {
         if (swap_quit_) return;
         lk.unlock();
         const Layer& L = layers_[(size_t) s->il];
-        const size_t e = (size_t) s->e, gu = L.gu_bytes;
+        const size_t ei = (size_t) s->e;
+        const size_t gu = L.g_bytes(ei), ud = L.u_bytes(ei), dn = L.d_bytes_of(ei);
         if (stream_stage_on()) {
-            stage_copy_streaming(s->pinned, L.exp_gate + e * L.gu_stride, gu);
-            stage_copy_streaming(s->pinned + gu, L.exp_up + e * L.gu_stride, gu);
-            stage_copy_streaming(s->pinned + 2 * gu, L.exp_down + e * L.d_stride, L.d_bytes);
+            stage_copy_streaming(s->pinned, L.exp_gate + L.g_off(ei), gu);
+            stage_copy_streaming(s->pinned + gu, L.exp_up + L.u_off(ei), gu);
+            stage_copy_streaming(s->pinned + gu + ud, L.exp_down + L.d_off(ei), dn);
         } else {
-            std::memcpy(s->pinned, L.exp_gate + e * L.gu_stride, gu);
-            std::memcpy(s->pinned + gu, L.exp_up + e * L.gu_stride, gu);
-            std::memcpy(s->pinned + 2 * gu, L.exp_down + e * L.d_stride, L.d_bytes);
+            std::memcpy(s->pinned, L.exp_gate + L.g_off(ei), gu);
+            std::memcpy(s->pinned + gu, L.exp_up + L.u_off(ei), gu);
+            std::memcpy(s->pinned + gu + ud, L.exp_down + L.d_off(ei), dn);
         }
-        cudaError_t err = cudaMemcpyAsync(s->slot, s->pinned, 2 * gu + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
+        cudaError_t err = cudaMemcpyAsync(s->slot, s->pinned, gu + ud + dn, cudaMemcpyHostToDevice, cs(swap_st_));
         if (err == cudaSuccess) err = cudaEventRecord(s->done, cs(swap_st_));
         lk.lock();
         if (err != cudaSuccess) {
@@ -2352,7 +2400,7 @@ void Engine::alloc() {
                              ? "the expert width is not a multiple of 128"
                              : "this build has no pointer-table MMQ for their types (STRATA_POLY_MMQ_TAB)");
         }
-        one_expert = std::max(one_expert, 2 * L.gu_bytes + L.d_bytes);
+        one_expert = std::max(one_expert, L.exp_max);
     }
     if (tiles) mmq_ = std::make_unique<Mmq>();
 
@@ -2473,7 +2521,7 @@ void Engine::alloc() {
             if (!L.moe) continue;
             bell = kernels::native_mmvq_ids_supported((int) L.gu_type) &&
                    kernels::native_mmvq_ids_supported((int) L.d_type);
-            bell_most = std::max(bell_most, 2 * L.gu_bytes + L.d_bytes);
+            bell_most = std::max(bell_most, L.exp_max);
         }
         if (bell && bell_most > 0) {
             h_bell_ = (ExpertBell*) hmalloc(sizeof(ExpertBell), "pinned memory", true);
@@ -2824,8 +2872,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 }
                 host_e[n_host] = (int32_t) e;
                 host_k[n_host] = k;
-                host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.gu_stride,
-                                  L.exp_down + e * L.d_stride, w[k], t};
+                host[n_host++] = {L.exp_gate + L.g_off(e), L.exp_up + L.u_off(e),
+                                  L.exp_down + L.d_off(e), w[k], t};
             }
         }
         // Strata's STRATA_ROUTE_TAIL_SKIP: an expert outside VRAM that every token here ranks at tail_skip or later

@@ -21,8 +21,11 @@
 //     tokenizer.*); tensors() and get() present those, tensor_data() points into the mapping;
 //   * the routed experts are in the `experts` section, one blob per expert - its [gate | up | down]
 //     rows back to back - described by experts.layout ("# experts v5": layer gu_type d_type offset
-//     blob_bytes).  expert_layer() gives a layer's blob; the engine addresses the three roles inside
-//     it with one stride.
+//     blob_bytes; v6 the same columns for NVFP4 blobs, which end in a 16-byte FP32 tail; v7 a sixth
+//     column, the up rows' type, for layers whose gate and up differ; v8 per-expert records, an
+//     "e layer expert gu_type d_type up_type blob_bytes" line per expert).  expert_layer() gives a
+//     layer's blob; the engine addresses the three roles inside it with one stride, or, for v8, with
+//     the per-expert offsets the layout gives.
 //
 // The meta section is JSON and the engine has no JSON library, so this carries a small reader for
 // the machine-written subset (objects, arrays, strings with \u escapes, numbers, true/false/null).
@@ -310,12 +313,18 @@ inline BasaltJson basalt_json_parse(const std::string& text, const std::string& 
 /// offset is from the start of that part's file.
 struct BasaltExpertLayer {
     int layer = 0;
-    uint32_t gu_type = 0;      // the gate's (and the up's) type
+    uint32_t gu_type = 0;      // the gate's (and, under v5 and v6, the up's) type
     uint32_t d_type = 0;       // the down's
+    uint32_t up_type = 0;      // v7: the up rows' type when it differs from the gate's
     uint32_t part = 0;
     uint64_t offset = 0;
     uint64_t blob_bytes = 0;
     uint32_t n_expert = 0;
+    // v8: one record per expert, in order; `off` from the start of the experts section, `blob` its
+    // whole size.  Empty under v5 to v7, where every expert of a layer is blob_bytes at a stride.
+    bool per_expert = false;
+    std::vector<uint32_t> ex_gu, ex_d, ex_up;
+    std::vector<uint64_t> ex_off, ex_blob;
 };
 
 class BasaltFile {
@@ -358,11 +367,11 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return part_base_[gguf_part_] + t.offset; }
+    const uint8_t* tensor_data(const TensorInfo& t) const { return part_base_[t.part] + t.offset; }
     /// Whether a tensor's payload lies inside its part (open() proved every one does; Shards checks again).
     bool in_bounds(const TensorInfo& t) const {
         const uint64_t bytes = tensor_payload_bytes(t);
-        const uint64_t room = part_size_[gguf_part_];
+        const uint64_t room = part_size_[t.part];
         return bytes != 0 && t.offset <= room && bytes <= room - t.offset;
     }
 
@@ -695,6 +704,7 @@ private:
             if ((uint64_t) offset > gguf->size || (uint64_t) bytes > gguf->size - (uint64_t) offset)
                 throw std::runtime_error("the tensor " + name + " does not fit the gguf section");
             t.offset = gguf->offset + (uint64_t) offset;
+            t.part = gguf->part;
             if (tensor_payload_bytes(t) != (uint64_t) bytes) {
                 std::string shp;
                 for (size_t k = 0; k < t.shape.size(); ++k)
@@ -706,10 +716,100 @@ private:
             tensors_.push_back(std::move(t));
         }
 
+        // A pack whose meta.tensors is thin keeps its dense tensors in `dense.index` instead (the NVFP4
+        // packs do): one "name 0 kind offset stored 0 dst rows cols 8 0 32 ..." line per tensor, offsets
+        // from the start of the `dense` section.  kind maps to the GGUF type the engine reads.
+        if (has_section("dense.index") && tensors.members.size() < 64) parse_dense_index();
+        // The NVFP4 packs keep their hyper-connection matrices and i8 projections in hc_fp8 / dense_i8,
+        // each a meta record of offset and shape beside the section's bytes.
+        if (meta.find("hc_fp8")) parse_i8_section("hc_fp8", 44);
+        if (meta.find("dense_i8")) parse_i8_section("dense_i8", 24);
+
         // The routed experts: the `experts` section and its layout, when the model has any.
         if (has_section("experts") != has_section("experts.layout"))
             throw std::runtime_error(path_ + ": the experts and experts.layout sections go together");
         if (has_section("experts.layout")) parse_experts();
+    }
+
+    // The `dense.index` of a pack whose meta.tensors is thin: "name 0 kind offset stored 0 dst rows cols
+    // 8 0 32 ..." per tensor, offsets from the start of the `dense` section.  kind is the stored form.
+    void parse_dense_index() {
+        std::string text;
+        read_section("dense.index", text);
+        const BasaltSection* dense = section("dense");
+        size_t pos = 0;
+        auto line = [&]() {
+            const size_t e = text.find('\n', pos);
+            std::string s = text.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
+            pos = e == std::string::npos ? text.size() : e + 1;
+            if (!s.empty() && s.back() == '\r') s.pop_back();
+            return s;
+        };
+        while (pos < text.size()) {
+            const std::string s = line();
+            if (s.empty() || s[0] == '#') continue;
+            std::vector<std::string> tok;
+            size_t b = 0;
+            while (b < s.size()) {
+                const size_t e = s.find(' ', b);
+                tok.push_back(s.substr(b, e == std::string::npos ? std::string::npos : e - b));
+                if (e == std::string::npos) break;
+                b = e + 1;
+            }
+            if (tok.size() < 12) continue;
+            const std::string kind = tok[2];
+            if (kind == "0") continue;   // served from the source, already in meta.tensors
+            // the index's kind is the stored form: 2 F32, 4 BF16, 5 F16
+            uint32_t type;
+            if (kind == "2") type = 0;
+            else if (kind == "4") type = 30;
+            else if (kind == "5") type = 1;   // F16
+            else throw std::runtime_error(path_ + ": dense.index kind '" + kind + "' is not one this engine can read");
+            const uint64_t at = std::strtoull(tok[3].c_str(), nullptr, 10);
+            const uint64_t ne0 = std::strtoull(tok[7].c_str(), nullptr, 10);
+            const uint64_t ne1 = std::strtoull(tok[8].c_str(), nullptr, 10);
+            TensorInfo t;
+            t.name = tok[0];
+            if (find(t.name)) continue;   // dense_i8 and hc_fp8 copy some of these; the first wins
+            t.type = type;
+            t.shape = {ne0, ne1 ? ne1 : 1};   // a norm is a column of one
+            t.offset = dense->offset + at;
+            t.part = dense->part;
+            tensors_.push_back(std::move(t));
+        }
+    }
+
+    // A meta record of offset-and-shape tensors beside a section (hc_fp8, dense_i8): each member is
+    // {offset, in, out} or {offset, rows, cols}; the bytes live in the section of the same name.
+    void parse_i8_section(const std::string& key, uint32_t type) {
+        std::string text;
+        if (!read_section("meta", text)) return;
+        const BasaltJson meta = basalt_json_parse(text, "meta");
+        const BasaltJson* rec = meta.find(key);
+        if (!rec) return;
+        const BasaltJson* ts = rec->find("tensors");
+        if (!ts || ts->type != BasaltJson::Type::Object) return;
+        const BasaltSection* sec = section(key);
+        if (!sec) return;
+        for (const auto& [name, v] : ts->members) {
+            if (find(name)) continue;   // a name already in dense.index or meta.tensors wins
+            TensorInfo t;
+            t.name = name;
+            t.type = type;
+            // hc_fp8 records name the codes' offset "codes"; dense_i8's is "offset"
+            const int64_t off = v.find("offset") ? v.at("offset", name).as_int(name + ".offset")
+                                                 : v.at("codes", name).as_int(name + ".codes");
+            if (v.find("rows")) {
+                // hc_fp8 stores [rows, cols] but the engine reads the matrix as [cols, rows]
+                t.shape = {(uint64_t) v.at("cols", name).as_int(name), (uint64_t) v.at("rows", name).as_int(name)};
+            } else {
+                // dense_i8 stores [out, in] but the engine reads the matrix as [in, out]
+                t.shape = {(uint64_t) v.at("in", name).as_int(name), (uint64_t) v.at("out", name).as_int(name)};
+            }
+            t.offset = sec->offset + (uint64_t) off;
+            t.part = sec->part;
+            tensors_.push_back(std::move(t));
+        }
     }
 
     static MetaType elem_type(const BasaltJson& v) {
@@ -777,9 +877,9 @@ private:
             const size_t v = head.find(" v");
             if (v == std::string::npos) throw std::runtime_error(path_ + ": experts.layout has no version");
             version = std::atoi(head.c_str() + v + 2);
-            if (version != 5)
+            if (version < 5 || version > 8)
                 throw std::runtime_error(path_ + ": experts.layout v" + std::to_string(version) +
-                                         ", this reader handles v5 packs (the GGUF-converted ones)");
+                                         ", this reader handles v5 to v8 packs");
             const size_t n = head.find("n_expert ");
             const size_t t = head.find("total ");
             if (n == std::string::npos || t == std::string::npos)
@@ -789,38 +889,80 @@ private:
             if (n_expert == 0)
                 throw std::runtime_error(path_ + ": experts.layout names no experts");
         }
-        uint64_t seen = 0, prev_end = 0;
+        auto types_ok = [&](int layer, int gu, int d, int up) {
+            int be = 0, bb = 0, de = 0, db = 0, ue = 0, ub = 0;
+            if (!block_geometry((uint32_t) gu, be, bb) || !block_geometry((uint32_t) d, de, db) ||
+                (up && !block_geometry((uint32_t) up, ue, ub)))
+                throw std::runtime_error(path_ + ": layer " + std::to_string(layer) + "'s expert types " +
+                                         std::to_string(gu) + "/" + std::to_string(d) +
+                                         (up ? "/" + std::to_string(up) : std::string()) +
+                                         " are not ones this engine can read");
+        };
+        uint64_t seen = 0, prev_end = 0, cur_off = 0;
         int prev_layer = -1;
         for (;;) {
             if (pos >= text.size()) break;
             const std::string s = line();
             if (s.empty()) continue;
             if (s[0] == '#') continue;
-            int layer = 0, gu = 0, d = 0;
+            if (version == 8 && s[0] == 'e') {
+                // an expert's record: it belongs to the layer line just read, in order
+                int layer = 0, expert = 0, gu = 0, d = 0, up = 0;
+                unsigned long long blob = 0;
+                if (std::sscanf(s.c_str(), "e %d %d %d %d %d %llu", &layer, &expert, &gu, &d, &up, &blob) != 6)
+                    throw std::runtime_error(path_ + ": experts.layout line '" + s + "' is not an expert record");
+                BasaltExpertLayer& e = experts_.back();
+                if (layer != e.layer || expert != (int) e.ex_gu.size())
+                    throw std::runtime_error(path_ + ": experts.layout's expert line '" + s +
+                                             "' does not follow its layer in order");
+                types_ok(layer, gu, d, up);
+                e.ex_gu.push_back((uint32_t) gu);
+                e.ex_d.push_back((uint32_t) d);
+                e.ex_up.push_back((uint32_t) up);
+                e.ex_blob.push_back(blob);
+                e.ex_off.push_back(cur_off);
+                cur_off += blob;
+                prev_end = cur_off;
+                seen += blob;
+                continue;
+            }
+            int layer = 0, gu = 0, d = 0, up = 0;
             unsigned long long off = 0, blob = 0;
-            if (std::sscanf(s.c_str(), "%d %d %d %llu %llu", &layer, &gu, &d, &off, &blob) != 5)
-                throw std::runtime_error(path_ + ": experts.layout line '" + s + "' is not five numbers");
+            const int cols = version >= 7 ? 6 : 5;
+            if (std::sscanf(s.c_str(), "%d %d %d %llu %llu %d", &layer, &gu, &d, &off, &blob, &up) != cols)
+                throw std::runtime_error(path_ + ": experts.layout line '" + s + "' is not " +
+                                         std::to_string(cols) + " numbers");
             if (layer <= prev_layer)
                 throw std::runtime_error(path_ + ": experts.layout's layers are not in order");
             prev_layer = layer;
-            int be = 0, bb = 0;
-            if (!block_geometry((uint32_t) gu, be, bb) || !block_geometry((uint32_t) d, be, bb))
-                throw std::runtime_error(path_ + ": layer " + std::to_string(layer) + "'s expert types " +
-                                         std::to_string(gu) + "/" + std::to_string(d) +
-                                         " are not ones this engine can read");
-            const uint64_t layer_bytes = blob * n_expert;
+            types_ok(layer, gu, d, version >= 7 ? up : 0);
             if (off < prev_end)
-                throw std::runtime_error(path_ + ": layer " + std::to_string(layer) + "'s experts overlap the layer before");
-            if (off > experts->size || layer_bytes > experts->size - off)
-                throw std::runtime_error(path_ + ": layer " + std::to_string(layer) + "'s experts do not fit the experts section");
+                throw std::runtime_error(path_ + ": layer " + std::to_string(layer) +
+                                         "'s experts overlap the layer before");
+            if (off > experts->size)
+                throw std::runtime_error(path_ + ": layer " + std::to_string(layer) +
+                                         "'s experts do not fit the experts section");
             BasaltExpertLayer e;
             e.layer = layer;
             e.gu_type = (uint32_t) gu;
             e.d_type = (uint32_t) d;
+            e.up_type = version >= 7 ? (uint32_t) up : 0;
             e.part = experts->part;
             e.offset = experts->offset + off;
-            e.blob_bytes = blob;
+            e.blob_bytes = blob;   // v8: the widest expert's, the header's claim
             e.n_expert = n_expert;
+            if (version == 8) {
+                // the "e" lines that follow give each expert's own types and size, packed tight
+                e.per_expert = true;
+                experts_.push_back(e);
+                cur_off = off;
+                prev_end = off;
+                continue;
+            }
+            const uint64_t layer_bytes = blob * n_expert;
+            if (layer_bytes > experts->size - off)
+                throw std::runtime_error(path_ + ": layer " + std::to_string(layer) +
+                                         "'s experts do not fit the experts section");
             experts_.push_back(e);
             prev_end = off + layer_bytes;
             seen += layer_bytes;

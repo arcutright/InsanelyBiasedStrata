@@ -50,6 +50,7 @@ struct Spec {
     int experts_part = 0;          ///< >= 1: a version 3 pack in experts_part + 1 parts
     uint32_t gu_type = 12;         ///< Q4_K gate and up
     uint32_t d_type = 13;          ///< Q5_K down
+    uint32_t up_type = 0;          ///< v7: the up rows' type when it differs from the gate's
     uint32_t n_expert = 2;
     int n_expert_layers = 2;
     int layout_version = 5;
@@ -113,13 +114,22 @@ Written write(const fs::path& dir, const std::string& stem, const Spec& spec, F 
         const uint64_t gu = matrix_bytes(spec.gu_type), d = matrix_bytes(spec.d_type);
         const uint64_t blob = 2 * gu + d;
         const uint64_t total = blob * spec.n_expert * (uint64_t) spec.n_expert_layers;
-        layout = "# experts v" + std::to_string(spec.layout_version) + ": layer gu_type d_type offset blob_bytes"
+        const uint32_t up = spec.up_type ? spec.up_type : spec.gu_type;
+        layout = "# experts v" + std::to_string(spec.layout_version) + ": layer gu_type d_type offset blob_bytes" +
+                 (spec.layout_version >= 7 ? " up_type" : "") +
                  " (n_expert " + std::to_string(spec.n_expert) + ", total " + std::to_string(total) + ")\n";
         experts.resize((size_t) total, 0);
         uint64_t off = 0;
         for (int il = 0; il < spec.n_expert_layers; ++il) {
             layout += std::to_string(il) + " " + std::to_string(spec.gu_type) + " " + std::to_string(spec.d_type) +
-                      " " + std::to_string(off) + " " + std::to_string(blob) + "\n";
+                      " " + std::to_string(off) + " " + std::to_string(blob);
+            if (spec.layout_version >= 7) layout += " " + std::to_string(up);
+            layout += "\n";
+            if (spec.layout_version == 8)
+                for (uint32_t e = 0; e < spec.n_expert; ++e)
+                    layout += "e " + std::to_string(il) + " " + std::to_string(e) + " " +
+                              std::to_string(spec.gu_type) + " " + std::to_string(spec.d_type) + " " +
+                              std::to_string(up) + " " + std::to_string(blob) + "\n";
             for (uint32_t e = 0; e < spec.n_expert; ++e) {
                 const uint64_t base = off + (uint64_t) e * blob;
                 for (uint64_t j = 0; j < blob; ++j) experts[(size_t) (base + j)] = pattern((uint8_t) (il * 10 + e), j);

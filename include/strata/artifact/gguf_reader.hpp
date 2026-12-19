@@ -221,6 +221,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 1;
         bytes = 1;
         return true;
+    case 44:   // F8_E4M3: one E4M3 code per value (the NVFP4 packs' hc_fp8 hyper-connection matrices)
+        elems = 1;
+        bytes = 1;
+        return true;
     case 40:   // NVFP4: 64 values = 4 UE4M3 sub-block scales + 32 bytes of E2M1 codes
         elems = 64;
         bytes = 36;
@@ -243,6 +247,7 @@ struct TensorInfo {
     std::vector<uint64_t> shape; // GGUF order: dim 0 varies fastest
     uint32_t type = 0;
     uint64_t offset = 0;
+    uint32_t part = 0;   // the part holding the bytes (a .basalt pack's dense tensors live in `dense`)
     uint64_t elements() const {
         uint64_t n = 1;
         for (auto d : shape) n *= d;

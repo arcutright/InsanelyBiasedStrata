@@ -108,7 +108,7 @@ wholly inside one part; the parts are mapped together and read as one model.
 |---|---|
 | Text serving | Yes - chat/completions, the one-shot `--tokens`, batching, the expert cache and streaming, prompt and conversation caches: every `strata-poly` flag behaves as it does on a GGUF. The pack's experts are read from the file like any other tensor source. |
 | Architectures | Whatever `strata-poly` supports, as far as the pack's `meta.gguf_kv` carries the keys - tested end to end with `qwen4exp` (Qwen4-35B-A3B). The pack's `general.architecture` picks the model family, as in a GGUF. |
-| Expert layouts | `experts.layout` v5 (the GGUF-converted packs: each layer's experts as `[gate \| up \| down]` blobs). Later layout versions are refused by name rather than misread. |
+| Expert layouts | `experts.layout` v5 to v8. v5 is the GGUF-converted packs (each layer's experts as `[gate \| up \| down]` blobs); v6 is v5's columns for NVFP4 blobs (which end in a 16-byte FP32 tail); v7 adds a sixth column, the up rows' type, for layers whose gate and up differ; v8 stores per-expert records so a mixed-rate pack packs each expert tight. A layout the reader does not handle is refused by name rather than misread. |
 | Vision | **Not supported.** A pack carries its vision section, but the front end's picture path (`--mmproj`) checks the projector against a GGUF model file and a pack is not one; `--mmproj` with a pack fails with a clear error. Serve the model's GGUF for images, or run the pack text-only. |
 | MTP / draft models | A pack carries none (the Qwen4 pack has no `nextn` tensors), so drafting needs a separate file - see [Drafter files](#drafter-files). |
 

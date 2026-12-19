@@ -333,11 +333,47 @@ int run_tests() {
               "a tensor past its section is refused");
     }
     {
+        // v6 is v5's columns (NVFP4 blobs merely end in a tail the engine knows about)
         TempDir d;
         basalt_fixture::Spec s = base_spec();
         s.layout_version = 6;
         const auto w = basalt_fixture::write(d.path, "V6", s);
-        check(error_of(w.paths[0]).find("handles v5") != std::string::npos,
+        const strata::BasaltFile f(w.paths[0]);
+        const strata::BasaltExpertLayer* l0 = f.expert_layer(0);
+        check(l0 && l0->gu_type == Q4_K && l0->d_type == Q5_K && !l0->per_expert,
+              "a v6 layout reads as v5's columns");
+    }
+    {
+        TempDir d;
+        basalt_fixture::Spec s = base_spec();
+        s.layout_version = 7;
+        s.up_type = Q6_K;
+        const auto w = basalt_fixture::write(d.path, "V7", s);
+        const strata::BasaltFile f(w.paths[0]);
+        const strata::BasaltExpertLayer* l0 = f.expert_layer(0);
+        check(l0 && l0->up_type == Q6_K && l0->gu_type == Q4_K, "a v7 layout keeps the up rows' own type");
+    }
+    {
+        TempDir d;
+        basalt_fixture::Spec s = base_spec();
+        s.layout_version = 8;
+        const auto w = basalt_fixture::write(d.path, "V8", s);
+        const strata::BasaltFile f(w.paths[0]);
+        const strata::BasaltSection* exp = f.section("experts");
+        const strata::BasaltExpertLayer* l0 = f.expert_layer(0);
+        const strata::BasaltExpertLayer* l1 = f.expert_layer(1);
+        const uint64_t blob = 2 * basalt_fixture::matrix_bytes(Q4_K) + basalt_fixture::matrix_bytes(Q5_K);
+        check(l0 && l0->per_expert && l0->ex_gu.size() == 2 && l0->ex_blob[0] == blob &&
+                  l0->ex_off[0] == 0 && l0->ex_off[1] == blob && l1->ex_off[0] == 2 * blob &&
+                  l0->offset == exp->offset && l1->offset == exp->offset + 2 * blob,
+              "a v8 layout keeps each expert's own record, packed in order");
+    }
+    {
+        TempDir d;
+        basalt_fixture::Spec s = base_spec();
+        s.layout_version = 9;
+        const auto w = basalt_fixture::write(d.path, "V9", s);
+        check(error_of(w.paths[0]).find("handles v5 to v8") != std::string::npos,
               "an experts layout this reader does not handle is refused");
     }
     std::printf(g_fail ? "basalt_reader_test: %d FAILED\n" : "basalt_reader_test: all passed\n", g_fail);
