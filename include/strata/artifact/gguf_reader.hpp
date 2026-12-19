@@ -248,6 +248,10 @@ struct TensorInfo {
     uint32_t type = 0;
     uint64_t offset = 0;
     uint32_t part = 0;   // the part holding the bytes (a .basalt pack's dense tensors live in `dense`)
+    // A pack's quantized rows carry one scale per output row beside the codes (hc_fp8: BF16, dense_i8 and
+    // head_i8: FP32, optionally a zero point).  0: no scales, the codes stand alone.
+    uint64_t scales = 0;
+    uint64_t scales_zero = 0;
     uint64_t elements() const {
         uint64_t n = 1;
         for (auto d : shape) n *= d;

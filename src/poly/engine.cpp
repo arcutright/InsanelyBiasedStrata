@@ -1433,6 +1433,44 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
     std::vector<float> f(count);
     const ggml_type_traits* traits = ggml_get_type_traits((ggml_type) t->type);
     if (t->type == kTypeF32) std::memcpy(f.data(), home(*t).data(*t), bytes);
+    else if (t->type == 44) {
+        // F8_E4M3: ggml has no to_float for it; decode here (E4M3 FN, no inf/nan) and apply the pack's
+        // one BF16 scale per output row.  f is [n_in, n_out], so output row j is column j of every row.
+        static const float* const lut = [] {
+            float* const t = new float[256];
+            for (int b = 0; b < 256; ++b) {
+                const int e = (b >> 3) & 0xF, m = b & 7;
+                const float v = e == 0 ? (float) m / 8.f * 0.015625f
+                                       : (1.f + (float) m / 8.f) * powf(2.f, (float) (e - 7));
+                t[b] = (b & 0x80) ? -v : v;
+            }
+            return t;
+        }();
+        const uint8_t* src = (const uint8_t*) home(*t).data(*t);
+        for (size_t i = 0; i < count; ++i) f[i] = lut[src[i]];
+        if (t->scales) {
+            const uint16_t* sc = (const uint16_t*)((const uint8_t*) home(*t).data(*t) + (t->scales - t->offset));
+            const size_t nout = t->shape[1];
+            for (size_t i = 0; i < count; ++i) {
+                uint32_t u = (uint32_t) sc[i % nout] << 16;
+                float s;
+                std::memcpy(&s, &u, sizeof s);
+                f[i] *= s;
+            }
+        }
+    }
+    else if (t->type == 24) {
+        // I8: the pack's codes with one FP32 scale per output row (and an optional zero point); the
+        // engine's f is [n_in, n_out], so output row j is column j of every row.
+        const uint8_t* src = (const uint8_t*) home(*t).data(*t);
+        for (size_t i = 0; i < count; ++i) f[i] = (float) (int8_t) src[i];
+        if (t->scales) {
+            const float* sc = (const float*)((const uint8_t*) home(*t).data(*t) + (t->scales - t->offset));
+            const size_t nout = t->shape[1];
+            const float z = t->scales_zero ? sc[0] : 0.f;   // one zero point for the whole tensor
+            for (size_t i = 0; i < count; ++i) f[i] = (f[i] - z) * sc[i % nout];
+        }
+    }
     else if (traits && traits->to_float) traits->to_float(home(*t).data(*t), f.data(), (int64_t) count);
     else throw std::runtime_error(t->name + " is " + shape_of(*t) + ", a type this engine cannot read");
     if (fix)

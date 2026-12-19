@@ -726,10 +726,11 @@ private:
         // a pack's draft layer lives in mtp/dense with its own index; surface those tensors too so a
         // drafter loader can find them by name
         if (has_section("mtp/dense.index")) parse_mtp_index();
-        // The NVFP4 packs keep their hyper-connection matrices and i8 projections in hc_fp8 / dense_i8,
-        // each a meta record of offset and shape beside the section's bytes.
+        // The NVFP4 packs keep their hyper-connection matrices, i8 projections and the output head in
+        // hc_fp8 / dense_i8 / head_i8, each a meta record of offset and shape beside the section's bytes.
         if (meta.find("hc_fp8")) parse_i8_section("hc_fp8", 44);
         if (meta.find("dense_i8")) parse_i8_section("dense_i8", 24);
+        if (meta.find("head_i8")) parse_head_i8();
 
         // The routed experts: the `experts` section and its layout, when the model has any.
         if (has_section("experts") != has_section("experts.layout"))
@@ -860,8 +861,38 @@ private:
             }
             t.offset = sec->offset + (uint64_t) off;
             t.part = sec->part;
+            // one scale per output row beside the codes: hc_fp8's live at "scales", dense_i8's at
+            // "scales_offset" (with an optional zero point)
+            if (v.find("scales"))
+                t.scales = sec->offset + (uint64_t) v.at("scales", name).as_int(name + ".scales");
+            else if (v.find("scales_offset")) {
+                t.scales = sec->offset + (uint64_t) v.at("scales_offset", name).as_int(name + ".scales_offset");
+                if (v.find("scales_zero"))
+                    t.scales_zero = (uint64_t) v.at("scales_zero", name).as_int(name + ".scales_zero");
+            }
             tensors_.push_back(std::move(t));
         }
+    }
+
+    // head_i8: the output head as one int8 matrix for the whole section ("output.weight", [in, out] codes
+    // with one FP32 scale per output row at scales_offset).  A pack with it has an untied lm_head.
+    void parse_head_i8() {
+        std::string text;
+        if (!read_section("meta", text)) return;
+        const BasaltJson meta = basalt_json_parse(text, "meta");
+        const BasaltJson* rec = meta.find("head_i8");
+        if (!rec) return;
+        const BasaltSection* sec = section("head_i8");
+        if (!sec || find("output.weight")) return;
+        TensorInfo t;
+        t.name = "output.weight";
+        t.type = 24;
+        t.shape = {(uint64_t) rec->at("in", "head_i8").as_int("head_i8.in"),
+                   (uint64_t) rec->at("out", "head_i8").as_int("head_i8.out")};
+        t.offset = sec->offset;
+        t.part = sec->part;
+        t.scales = sec->offset + (uint64_t) rec->at("scales_offset", "head_i8").as_int("head_i8.scales_offset");
+        tensors_.push_back(std::move(t));
     }
 
     static MetaType elem_type(const BasaltJson& v) {
