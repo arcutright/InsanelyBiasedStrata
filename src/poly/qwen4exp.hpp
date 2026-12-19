@@ -168,6 +168,25 @@ private:
     // MTP draft block head mixer (blk.n_layer_.nextn.hc_head_*)
     Dev d_hc_head_norm_, d_hc_head_down_, d_hc_head_up_;
 
+    // A pack's dflash2 block drafter (meta.dflash2 + the dflash2 section), run on the host: config and the
+    // resolved tensor bytes, so --draft-model <pack> drafts with it
+    bool d2_ = false;
+    int d2_layers_ = 0, d2_block_ = 0, d2_mask_ = 0, d2_heads_ = 0, d2_kv_ = 0, d2_hd_ = 0, d2_ff_ = 0;
+    int d2_rank_ = 0, d2_topk_ = 0, d2_taps_ = 0;
+    std::vector<int> d2_tap_layers_;
+    struct D2T { const uint8_t* p = nullptr; int rows = 0, cols = 0, type = 0; };
+    std::map<std::string, D2T> d2_t_;
+    std::vector<int32_t> d2_out_;   // the block's drafted tokens, filled on the first step
+    int d2_pos_ = 0;
+    void load_dflash2();
+    void draft_dflash2(const float* hid);
+
+    // A pack's mtp draft layer (mtp/dense.index): fc_embedding/fc_hidden dequantized to the host, scored by
+    // the main head.  Set when the pack carries mtp but no nextn head.
+    bool mtp2_ = false;
+    std::vector<float> mtp_en_f_, mtp_hd_f_;
+    void load_mtp_drafter();
+
     // Architecture geometry
     int hc_ = 4, hc_lr_ = 256, hc_dim_ = 0;
     int n_head_ = 0, n_kv_ = 0, head_dim_ = 0, n_rot_ = 0, sections_ = 1;

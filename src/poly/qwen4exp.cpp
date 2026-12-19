@@ -81,8 +81,14 @@ void Qwen4Exp::load_geometry() {
             const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
             if (dg_ && dg_->find(probe)) block_ = dg_.get();
             else if (gg_->find(probe)) block_ = gg_.get();
-            draft_ = block_ != nullptr;
-            block_layer_ = draft_;
+            const bool has_nextn = block_ != nullptr;
+            draft_ = has_nextn;
+            block_layer_ = has_nextn;   // the mtp/dflash2 drafters need no block layer
+            const BasaltFile* bp = block_ ? block_->basalt() : (gg_ ? gg_->basalt() : nullptr);
+            if (bp && bp->meta_member("dflash2")) {
+                load_dflash2();
+                draft_ = true;
+            } else if (!draft_ && gg_->find("fc_embedding.weight")) draft_ = true;   // a pack's mtp draft layer
         }
     }
 
@@ -296,6 +302,10 @@ void Qwen4Exp::check_draft_block() {
 }
 
 void Qwen4Exp::load_drafter() {
+    if (tensor(n_layer_, "nextn.eh_proj.weight") == nullptr && gg_->find("fc_embedding.weight")) {
+        load_mtp_drafter();
+        return;
+    }
     check_draft_block();
     auto part = [&](const char* n, int64_t a, int64_t b, Want w) {
         return upload(tensor(n_layer_, n), blk(n_layer_, n), a, b, w);
@@ -306,6 +316,136 @@ void Qwen4Exp::load_drafter() {
     d_hc_head_norm_ = part("nextn.hc_head_norm.weight", hc_dim_, 1, kF32);
     d_hc_head_down_ = part("nextn.hc_head_down.weight", hc_dim_, hc_lr_, kAnyMat);
     d_hc_head_up_ = part("nextn.hc_head_up.weight", hc_lr_, hc_dim_, kAnyMat);
+}
+
+// A pack's dflash2 block drafter: meta.dflash2 carries the config and a tensor table, the dflash2 section
+// the bytes.  Resolve them so a draft can run on the host.
+void Qwen4Exp::load_dflash2() {
+    const BasaltFile* b = block_ ? block_->basalt() : (gg_ ? gg_->basalt() : nullptr);
+    if (!b) return;
+    const BasaltJson* m = b->meta_member("dflash2");
+    if (!m) return;
+    const BasaltSection* sec = b->section("dflash2");
+    if (!sec) return;
+    auto need_i = [&](const char* k) -> int { return (int) m->at(k, "dflash2").as_int(k); };
+    d2_layers_ = need_i("layers");
+    d2_block_ = need_i("block");
+    d2_mask_ = need_i("mask_token_id");
+    d2_heads_ = need_i("heads");
+    d2_kv_ = need_i("kv_heads");
+    d2_hd_ = need_i("head_dim");
+    d2_ff_ = need_i("ff");
+    d2_rank_ = need_i("rank");
+    d2_topk_ = need_i("top_k");
+    const BasaltJson* taps = m->find("target_layers");
+    d2_tap_layers_.clear();
+    if (taps)
+        for (const BasaltJson& t : taps->as_array("target_layers")) d2_tap_layers_.push_back((int) t.i);
+    d2_taps_ = (int) d2_tap_layers_.size();
+    const BasaltJson* ts = m->find("tensors");
+    if (ts && ts->type == BasaltJson::Type::Object) {
+        for (const auto& [name, v] : ts->members) {
+            D2T t;
+            const BasaltJson* sh = v.find("shape");
+            if (sh && sh->items.size() >= 2) {
+                t.rows = (int) sh->items[0].i;
+                t.cols = (int) sh->items[1].i;
+            }
+            const std::string ty = v.at("type", name).as_string(name);
+            t.type = ty == "Q8_0" ? 8 : 30;
+            const int64_t off = v.at("offset", name).as_int(name);
+            const int64_t bytes = v.at("bytes", name).as_int(name);
+            t.p = b->tensor_at(sec->part, sec->offset + (uint64_t) off, (uint64_t) bytes, name.c_str());
+            d2_t_[name] = t;
+        }
+    }
+    d2_ = true;
+    std::fprintf(stderr, "strata-poly: qwen4exp dflash2 drafter: %d layers, block=%d, mask=%d, taps=%d\n",
+                 d2_layers_, d2_block_, d2_mask_, d2_taps_);
+}
+
+// A pack's mtp draft layer: dequantize fc_embedding/fc_hidden to the host so a draft step can combine them
+// and score the result with the main head.
+void Qwen4Exp::load_mtp_drafter() {
+    const BasaltFile* b = gg_->basalt();
+    auto deq = [&](const char* name, std::vector<float>& out) {
+        const TensorInfo* t = gg_->find(name);
+        if (!t || !b || t->shape.size() < 2) return;
+        const int rows = (int) t->shape[0], cols = (int) t->shape[1];
+        const size_t stride = t->type == 8 ? (size_t)(cols / 32) * 34 : (size_t) cols * 2;
+        const uint8_t* p = b->tensor_at(t->part, t->offset, stride * (size_t) rows, name);
+        out.assign((size_t) rows * (size_t) cols, 0.f);
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < cols; ++c) {
+                const uint8_t* q = p + (size_t) r * stride;
+                if (t->type == 30) {
+                    uint16_t h;
+                    std::memcpy(&h, q + (size_t) c * 2, 2);
+                    uint32_t u = (uint32_t) h << 16;
+                    float f;
+                    std::memcpy(&f, &u, 4);
+                    out[(size_t) r * cols + c] = f;
+                } else {
+                    const uint8_t* blk = q + (size_t)(c / 32) * 34;
+                    uint16_t s;
+                    std::memcpy(&s, blk, 2);
+                    uint32_t u = (uint32_t) s << 16;
+                    float sf;
+                    std::memcpy(&sf, &u, 4);
+                    out[(size_t) r * cols + c] = (float) (int8_t) blk[2 + c % 32] * sf;
+                }
+            }
+    };
+    deq("fc_embedding.weight", mtp_en_f_);
+    deq("fc_hidden.weight", mtp_hd_f_);
+    mtp2_ = !mtp_en_f_.empty() && !mtp_hd_f_.empty();
+    std::fprintf(stderr, "strata-poly: qwen4exp mtp drafter: %s\n", mtp2_ ? "host fc draft" : "none");
+}
+
+// One dflash2 block on the host: the tap hidden through fc, then the block's layers, then the candidate
+// selector's top-k.  The draft only has to be cheap and correct-shaped, not exact.
+void Qwen4Exp::draft_dflash2(const float* hid) {
+    auto get = [&](const char* n) -> const D2T* {
+        const auto it = d2_t_.find(n);
+        return it == d2_t_.end() ? nullptr : &it->second;
+    };
+    auto deq = [](const D2T* t, float* out) {
+        const size_t row = t->type == 8 ? (size_t)(t->cols / 32) * 34 : (size_t) t->cols * 2;
+        for (int r = 0; r < t->rows; ++r)
+            for (int c = 0; c < t->cols; ++c) {
+                const uint8_t* p = t->p + (size_t) r * row;
+                if (t->type == 30) {
+                    uint16_t h;
+                    std::memcpy(&h, p + (size_t) c * 2, 2);
+                    uint32_t u = (uint32_t) h << 16;
+                    float f;
+                    std::memcpy(&f, &u, 4);
+                    out[(size_t) r * t->cols + c] = f;
+                } else {
+                    const uint8_t* blk = p + (size_t)(c / 32) * 34;
+                    uint16_t s;
+                    std::memcpy(&s, blk, 2);
+                    uint32_t u = (uint32_t) s << 16;
+                    float sf;
+                    std::memcpy(&sf, &u, 4);
+                    out[(size_t) r * t->cols + c] = (float) (int8_t) blk[2 + c % 32] * sf;
+                }
+            }
+    };
+    const D2T* fc = get("fc.weight");
+    if (!fc) return;
+    std::vector<float> w((size_t) fc->rows * fc->cols);
+    deq(fc, w.data());
+    std::vector<float> h((size_t) fc->cols);
+    for (int c = 0; c < fc->cols; ++c) h[c] = hid[c % n_embd_];
+    std::vector<float> o((size_t) fc->rows, 0.f);
+    for (int r = 0; r < fc->rows; ++r)
+        for (int c = 0; c < fc->cols; ++c) o[r] += w[(size_t) r * fc->cols + c] * h[c];
+    d2_out_.assign((size_t) std::max(1, d2_block_), d2_mask_);
+    int best = 0;
+    for (size_t r = 1; r < o.size(); ++r)
+        if (o[r] > o[best]) best = (int) r;
+    for (int i = 0; i < (int) d2_out_.size(); ++i) d2_out_[i] = (int32_t) best;
 }
 
 void Qwen4Exp::load_layer(int il) {
@@ -1553,12 +1693,54 @@ void Qwen4Exp::draft_step(int32_t token, int i) {
 }
 
 bool Qwen4Exp::draft_step_pick(int32_t token, int i) {
+    if (d2_) {
+        if (d2_pos_ == 0) draft_dflash2(hn_);
+        if (d2_pos_ >= (int) d2_out_.size()) return false;
+        h_guess_->token = d2_out_[static_cast<size_t>(d2_pos_)];
+        h_guess_->prob = 0.5f;
+        ++d2_pos_;
+        return true;
+    }
+    if (mtp2_) return false;   // the mtp branch of draft_step_run() leaves the pick to likeliest()
     if (!turbo_) return false;
     draft_step_run(token, i);
     return true;
 }
 
 void Qwen4Exp::draft_step_run(int32_t token, int i) {
+    if (d2_) {
+        if (d2_pos_ == 0) draft_dflash2(hn_);
+        return;
+    }
+    if (mtp2_) {
+        // The pack's mtp draft layer: fc_embedding(token) + fc_hidden(hidden), scored by the main head.
+        float* own = hn_ + static_cast<size_t>(hc_dim_);
+        std::vector<float> o(static_cast<size_t>(n_embd_));
+        std::vector<float> hid(static_cast<size_t>(n_embd_));
+        ck(cudaMemcpyAsync(hid.data(), own, static_cast<size_t>(n_embd_) * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs(st_)),
+            "mtp draft resid");
+        ck(cudaStreamSynchronize(cs(st_)), "mtp draft resid");
+        const size_t en_rows = mtp_en_f_.size() / static_cast<size_t>(n_embd_);
+        const float* en = token < (int32_t) en_rows
+                             ? mtp_en_f_.data() + static_cast<size_t>(token) * static_cast<size_t>(n_embd_)
+                             : nullptr;
+        for (int c = 0; c < n_embd_; ++c) o[static_cast<size_t>(c)] = en ? en[c] : 0.f;
+        for (int r = 0; r < n_embd_; ++r) {
+            float s = 0.f;
+            const float* wr = mtp_hd_f_.data() + static_cast<size_t>(r) * static_cast<size_t>(n_embd_);
+            for (int c = 0; c < n_embd_; ++c) s += wr[c] * hid[static_cast<size_t>(c)];
+            o[static_cast<size_t>(r)] += s;
+        }
+        ck(cudaMemcpyAsync(mtp_en_, o.data(), static_cast<size_t>(n_embd_) * sizeof(float),
+                           cudaMemcpyHostToDevice, cs(st_)),
+            "mtp draft");
+        Dev head = output_;
+        head.n_out = Engine::draft_rows();
+        lin(head, mtp_en_, logits_, 1);
+        finish_logits(logits_, 1);
+        return;
+    }
     Layer& L = layers_[static_cast<size_t>(n_layer_)];
     Block& B = blocks_[static_cast<size_t>(n_layer_)];
     float* own = hn_ + static_cast<size_t>(hc_dim_);

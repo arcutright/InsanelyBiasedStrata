@@ -382,6 +382,8 @@ public:
             if (s.name == name) return &s;
         return nullptr;
     }
+    /// A top-level meta member (dflash2, mtp, vision, ...) as parsed JSON, or nullptr.
+    const BasaltJson* meta_member(const std::string& key) const { return meta_json_.find(key); }
     bool has_section(const std::string& name) const { return section(name) != nullptr; }
     /// A section's bytes, copied out (the meta is a few MB; the rest is never read whole).
     bool read_section(const std::string& name, std::string& out) const {
@@ -665,6 +667,7 @@ private:
         const BasaltJson meta = basalt_json_parse(text, "meta");
         if (meta.type != BasaltJson::Type::Object)
             throw std::runtime_error(path_ + ": the meta section is not an object");
+        meta_json_ = meta;
 
         // The metadata the engine reads, as the GGUF reader would have it: arrays keep their count and
         // a sample of their first 64 values, as GgufFile does.  A version 1 pack's meta also carries
@@ -720,6 +723,9 @@ private:
         // packs do): one "name 0 kind offset stored 0 dst rows cols 8 0 32 ..." line per tensor, offsets
         // from the start of the `dense` section.  kind maps to the GGUF type the engine reads.
         if (has_section("dense.index") && tensors.members.size() < 64) parse_dense_index();
+        // a pack's draft layer lives in mtp/dense with its own index; surface those tensors too so a
+        // drafter loader can find them by name
+        if (has_section("mtp/dense.index")) parse_mtp_index();
         // The NVFP4 packs keep their hyper-connection matrices and i8 projections in hc_fp8 / dense_i8,
         // each a meta record of offset and shape beside the section's bytes.
         if (meta.find("hc_fp8")) parse_i8_section("hc_fp8", 44);
@@ -775,6 +781,52 @@ private:
             t.shape = {ne0, ne1 ? ne1 : 1};   // a norm is a column of one
             t.offset = dense->offset + at;
             t.part = dense->part;
+            tensors_.push_back(std::move(t));
+        }
+    }
+
+    // The draft layer's index (mtp/dense.index): "name kind rows cols offset bytes" per tensor, offsets
+    // from the start of the mtp/dense section.  kind is the stored form (q8_0, bf16, f32).
+    void parse_mtp_index() {
+        std::string text;
+        read_section("mtp/dense.index", text);
+        const BasaltSection* sec = section("mtp/dense");
+        if (!sec) return;
+        size_t pos = 0;
+        auto line = [&]() {
+            const size_t e = text.find('\n', pos);
+            std::string s = text.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
+            pos = e == std::string::npos ? text.size() : e + 1;
+            if (!s.empty() && s.back() == '\r') s.pop_back();
+            return s;
+        };
+        while (pos < text.size()) {
+            const std::string s = line();
+            if (s.empty() || s[0] == '#') continue;
+            std::vector<std::string> tok;
+            size_t b = 0;
+            while (b < s.size()) {
+                const size_t e = s.find(' ', b);
+                tok.push_back(s.substr(b, e == std::string::npos ? std::string::npos : e - b));
+                if (e == std::string::npos) break;
+                b = e + 1;
+            }
+            if (tok.size() < 6) continue;
+            uint32_t type;
+            if (tok[1] == "q8_0") type = 8;
+            else if (tok[1] == "bf16") type = 30;
+            else if (tok[1] == "f32") type = 0;
+            else continue;
+            const uint64_t ne0 = std::strtoull(tok[2].c_str(), nullptr, 10);
+            const uint64_t ne1 = std::strtoull(tok[3].c_str(), nullptr, 10);
+            const uint64_t at = std::strtoull(tok[4].c_str(), nullptr, 10);
+            TensorInfo t;
+            t.name = tok[0];
+            if (find(t.name)) continue;
+            t.type = type;
+            t.shape = {ne0, ne1 ? ne1 : 1};
+            t.offset = sec->offset + at;
+            t.part = sec->part;
             tensors_.push_back(std::move(t));
         }
     }
@@ -996,6 +1048,7 @@ private:
     std::vector<BasaltSection> sections_;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
+    BasaltJson meta_json_;   // the whole meta section, for the drafter/vision loaders
     std::vector<BasaltExpertLayer> experts_;
 };
 

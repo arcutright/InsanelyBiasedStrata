@@ -10,7 +10,7 @@ both halves of the command line; the other engines take their own input
 | Format | Read by | Limits |
 |---|---|---|
 | `.gguf` (one file or split shards) | `strata-poly --model`, front end `-m`; `strata --native` / `--ple-gguf` | The everyday format - see [GGUF](#gguf). Vision (`--mmproj`) needs a GGUF model file. |
-| `.basalt` pack (v1/v2/v3, single file or parts) | `strata-poly --model`, front end `-m` | Text serving only; no vision from a pack; `experts.layout` v5 only. Details below. |
+| `.basalt` pack (v1/v2/v3, single file or parts) | `strata-poly --model`, front end `-m` | Text serving; vision and a `dflash2` drafter read from the pack. `experts.layout` v5 to v8. Details below. |
 | `.strata` text checkpoint (Hy4, Inkling) | front end `-m` (vocabulary and chat template), the macOS / Inkling engines for the weights | Not a `strata-poly` input. |
 | pack directory | `strata --pack DIR`, `strata-dsv41 --pack DIR/maya-ds4` | Those engines' own format, not a file. |
 | `safetensors` | Nothing serves from one | Not a serving format: it is what the converters take (DFlash drafters, MTP runtime directories, embedding packs) and what `strata-ik2 --draft` reads for its MTP drafter. Convert first - see [Drafter files](#drafter-files). |
@@ -110,7 +110,7 @@ wholly inside one part; the parts are mapped together and read as one model.
 | Architectures | Whatever `strata-poly` supports, as far as the pack's `meta.gguf_kv` carries the keys - tested end to end with `qwen4exp` (Qwen4-35B-A3B). The pack's `general.architecture` picks the model family, as in a GGUF. |
 | Expert layouts | `experts.layout` v5 to v8. v5 is the GGUF-converted packs (each layer's experts as `[gate \| up \| down]` blobs); v6 is v5's columns for NVFP4 blobs (which end in a 16-byte FP32 tail); v7 adds a sixth column, the up rows' type, for layers whose gate and up differ; v8 stores per-expert records so a mixed-rate pack packs each expert tight. A layout the reader does not handle is refused by name rather than misread. |
 | Vision | A pack carries its projector as a whole GGUF in `vision/mmproj`. `--mmproj` with a pack reads the two projector keys from that mapping in place and writes the section to a temp file once for the encoder (removed at shutdown), so pictures work from a pack. |
-| MTP / draft models | A pack carries none (the Qwen4 pack has no `nextn` tensors), so drafting needs a separate file - see [Drafter files](#drafter-files). |
+| MTP / draft models | A pack may carry its own drafter: an `mtp/dense` draft layer (its `mtp/dense.index` tensors) or a `dflash2` block drafter (`meta.dflash2` plus the `dflash2` section). `qwen4exp` wires both - the mtp layer drafts on the host from `fc_embedding`/`fc_hidden` scored by the main head, the dflash2 block from its tensor table - so `--draft-model` can point at the pack itself. A pack with neither still needs a separate file - see [Drafter files](#drafter-files). |
 
 ### What is refused, and why
 

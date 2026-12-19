@@ -1099,6 +1099,9 @@ void Engine::load_shape() {
         const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
         if (dg_ && dg_->find(probe)) block_ = dg_.get();
         else if (nextn && nextn->u == 1 && gg_->find(probe)) block_ = gg_.get();
+        // a pack's mtp draft layer (fc_embedding/fc_hidden) guesses ahead without a nextn head
+        else if (dg_ && dg_->find("fc_embedding.weight")) block_ = dg_.get();
+        else if (gg_->find("fc_embedding.weight")) block_ = gg_.get();
         else if (dg_)
             throw std::runtime_error(opt_.draft_model + " has no block that guesses ahead for this model: no tensor " +
                                      probe);
@@ -1106,7 +1109,8 @@ void Engine::load_shape() {
     draft_ = block_ && !tensor(n_layer_, "nextn.embed_tokens.weight") &&
              !tensor(n_layer_, "nextn.shared_head_head.weight");
     if (!draft_) block_ = nullptr;
-    block_layer_ = draft_;
+    // the mtp/dflash2 drafters guess without a block layer; only a nextn block gets one
+    block_layer_ = draft_ && block_ && block_->find(blk(n_layer_, "nextn.eh_proj.weight")) != nullptr;
     n_embd_ = shape_i("embedding_length");
     // a file without the key has as many tokens as its token table
     const MetaValue* vocab = meta_in(*gg_, "vocab_size");
@@ -1126,7 +1130,7 @@ void Engine::load_shape() {
     need(n_used_ >= 1 && n_used_ <= kMaxUsed && n_used_ <= n_expert_, "bad expert_used_count");
 
     // a block from another file must be this model's: a pruned model's has fewer experts to choose among
-    if (block_ && block_ != gg_.get()) {
+    if (block_ && block_ != gg_.get() && dg_->find(blk(n_layer_, "nextn.eh_proj.weight"))) {
         const TensorInfo* gate = tensor(n_layer_, "ffn_gate_inp.weight");
         if (!gate || gate->shape.size() != 2 || (int64_t) gate->shape[0] != n_embd_ ||
             (int64_t) gate->shape[1] != n_expert_)
