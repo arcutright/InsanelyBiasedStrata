@@ -3,6 +3,7 @@
 
 #include "engine.hpp"
 
+#include "strata/artifact/basalt_reader.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cuda_runtime.h>
@@ -113,11 +114,22 @@ inline std::vector<float> clamp_limits(const MetaValue* v, int n_layer) {
     return out;
 }
 
-// The model's GGUF: one file, or the numbered files llama.cpp splits a large one into.  The first has the
-// metadata, and a tensor is in the file that lists it.
+// The model's file: a GGUF - one file, or the numbered files llama.cpp splits a large one into, the first
+// with the metadata and a tensor in the file that lists it - or a .basalt pack, which is one file holding
+// the metadata, the tensors and the routed experts (BasaltFile).  A tensor is looked up across all of them.
 class Shards {
 public:
     explicit Shards(const std::string& path) {
+        if (basalt_is_pack(path)) {
+            // A pack is one file and is not a split model: the split.* keys its source GGUF carried are
+            // metadata, not a call to look for more files.  A pack in parts names them all.
+            basalt_ = std::make_unique<BasaltFile>(path);
+            paths_ = basalt_->paths();
+            for (const TensorInfo& t : basalt_->tensors())
+                if (!where_.emplace(t.name, Where{&t, nullptr}).second)
+                    throw std::runtime_error("tensor " + t.name + " is listed twice in " + path);
+            return;
+        }
         files_.push_back(std::make_unique<GgufFile>(path));
         paths_.push_back(path);
         const MetaValue* no = files_[0]->get("split.no");
@@ -146,16 +158,28 @@ public:
                     throw std::runtime_error("tensor " + t.name + " is in two of the model's files");
     }
 
-    const MetaValue* get(const std::string& key) const { return files_[0]->get(key); }
+    /// Whether the model is a .basalt pack.  Its routed experts are then in the pack's `experts` section
+    /// (Engine::load_moe), not in tensors of their own.
+    bool is_basalt() const { return basalt_ != nullptr; }
+    /// The pack, when the model is one.
+    const BasaltFile* basalt() const { return basalt_.get(); }
+
+    const MetaValue* get(const std::string& key) const {
+        return basalt_ ? basalt_->get(key) : files_[0]->get(key);
+    }
     const std::vector<std::string>& paths() const { return paths_; }
     const TensorInfo* find(const std::string& name) const {
         const auto it = where_.find(name);
         return it == where_.end() ? nullptr : it->second.t;
     }
-    const uint8_t* data(const TensorInfo& t) const { return where_.at(t.name).file->tensor_data(t); }
+    const uint8_t* data(const TensorInfo& t) const {
+        const Where& w = where_.at(t.name);
+        return w.file ? w.file->tensor_data(t) : basalt_->tensor_data(t);
+    }
     /// The files' bytes together.
     uint64_t bytes() const {
         uint64_t n = 0;
+        if (basalt_) return basalt_->file_size();
         for (const auto& f : files_) n += f->file_size();
         return n;
     }
@@ -166,9 +190,18 @@ public:
     }
     /// A tensor's byte count, after checking that its file holds that much.
     size_t payload(const TensorInfo& t) const {
-        const GgufFile& g = *where_.at(t.name).file;
-        const uint64_t bytes = tensor_payload_bytes(t), room = g.file_size() - g.data_start();
-        if (bytes == 0 || t.offset > room || bytes > room - t.offset)
+        const Where& w = where_.at(t.name);
+        const uint64_t bytes = tensor_payload_bytes(t);
+        if (bytes == 0) throw std::runtime_error("tensor " + t.name + " " + shape_of(t) + " has no byte count");
+        if (!w.file) {
+            // A pack's tensors are proven to lie inside their part at open; the pack checks again.
+            if (!basalt_->in_bounds(t))
+                throw std::runtime_error("tensor " + t.name + " " + shape_of(t) + " does not fit its file");
+            return (size_t) bytes;
+        }
+        // A GGUF's tensor offsets are from its data section.
+        const uint64_t room = w.file->file_size() - w.file->data_start();
+        if (t.offset > room || bytes > room - t.offset)
             throw std::runtime_error("tensor " + t.name + " " + shape_of(t) + " does not fit its file");
         return (size_t) bytes;
     }
@@ -176,8 +209,9 @@ public:
 private:
     struct Where {
         const TensorInfo* t;
-        const GgufFile* file;
+        const GgufFile* file;   // null when the tensor is in the pack
     };
+    std::unique_ptr<BasaltFile> basalt_;
     std::vector<std::unique_ptr<GgufFile>> files_;
     std::vector<std::string> paths_;
     std::unordered_map<std::string, Where> where_;

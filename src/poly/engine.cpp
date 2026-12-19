@@ -1150,37 +1150,75 @@ void Engine::load_moe(int il, bool shared) {
         L.sh_down = mat("ffn_down_shexp.weight", n_ff_shexp_, n_embd_);
     }
 
-    auto exps = [&](const char* n, int64_t n_in, int64_t rows) -> const TensorInfo& {
-        const TensorInfo* t = tensor(il, n);
-        if (!t) throw std::runtime_error("the GGUF has no tensor " + blk(il, n));
-        if (t->shape.size() != 3 || (int64_t) t->shape[0] != n_in || (int64_t) t->shape[1] != rows ||
-            (int64_t) t->shape[2] != n_expert_)
-            throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected [" + std::to_string(n_in) + ", " +
-                                     std::to_string(rows) + ", " + std::to_string(n_expert_) + "]");
-        return *t;
-    };
-    const TensorInfo& td = exps("ffn_down_exps.weight", n_ff_exp_, n_embd_);
-    L.d_type = td.type;
-    L.d_bytes = home(td).payload(td) / (size_t) n_expert_;
-    L.exp_down = home(td).data(td);
-    if (tensor(il, "ffn_gate_up_exps.weight")) {
-        const TensorInfo& gu = exps("ffn_gate_up_exps.weight", n_embd_, 2 * n_ff_exp_);
-        L.gu_type = gu.type;
-        L.gu_stride = home(gu).payload(gu) / (size_t) n_expert_;
-        L.gu_bytes = L.gu_stride / 2;
-        L.exp_gate = home(gu).data(gu);
+    if (const BasaltFile* b = gg_->basalt()) {
+        // The pack keeps a layer's routed experts in its `experts` section: n_expert blobs back to back,
+        // each an expert's gate | up | down rows verbatim from the source GGUF.  The stride from one
+        // expert to the next is the blob's whole size, for gate, up and down alike.
+        const BasaltExpertLayer* e = b->expert_layer(il);
+        if (!e) throw std::runtime_error("the .basalt pack has no routed experts for layer " + std::to_string(il));
+        if (e->n_expert != (uint32_t) n_expert_)
+            throw std::runtime_error(blk(il, "experts") + ": the pack has " + std::to_string(e->n_expert) +
+                                     " experts, the model " + std::to_string(n_expert_));
+        int be = 0, bb = 0, de = 0, db = 0;
+        if (!block_geometry(e->gu_type, be, bb))
+            throw std::runtime_error(blk(il, "experts") + ": expert type " + std::to_string(e->gu_type) +
+                                     " is not one this engine can read");
+        if (!block_geometry(e->d_type, de, db))
+            throw std::runtime_error(blk(il, "experts") + ": expert type " + std::to_string(e->d_type) +
+                                     " is not one this engine can read");
+        const uint64_t gu_elems = (uint64_t) n_embd_ * (uint64_t) n_ff_exp_;
+        const uint64_t d_elems = (uint64_t) n_ff_exp_ * (uint64_t) n_embd_;
+        if (gu_elems % (uint64_t) be || d_elems % (uint64_t) de)
+            throw std::runtime_error(blk(il, "experts") + ": a row is not whole blocks of the expert types");
+        L.gu_type = e->gu_type;
+        L.d_type = e->d_type;
+        L.gu_bytes = (size_t) (gu_elems / (uint64_t) be) * (size_t) bb;
+        L.d_bytes = (size_t) (d_elems / (uint64_t) de) * (size_t) db;
+        if (e->blob_bytes != 2 * L.gu_bytes + L.d_bytes)
+            throw std::runtime_error("layer " + std::to_string(il) + "'s experts are " +
+                                     std::to_string(e->blob_bytes) + " bytes each, but its gate, up and down at " +
+                                     strata::ggml_type_name(e->gu_type) + " and " + strata::ggml_type_name(e->d_type) +
+                                     " are " +
+                                     std::to_string(2 * L.gu_bytes + L.d_bytes) + " bytes");
+        L.exp_gate = b->tensor_at(e->part, e->offset, e->blob_bytes * (uint64_t) e->n_expert,
+                                  blk(il, "experts").c_str());
         L.exp_up = L.exp_gate + L.gu_bytes;
+        L.exp_down = L.exp_gate + 2 * L.gu_bytes;
+        L.gu_stride = L.d_stride = e->blob_bytes;
     } else {
-        const TensorInfo& tg = exps("ffn_gate_exps.weight", n_embd_, n_ff_exp_);
-        const TensorInfo& tu = exps("ffn_up_exps.weight", n_embd_, n_ff_exp_);
-        if (tg.type != tu.type)
-            throw std::runtime_error(tg.name + " and " + tu.name +
-                                     " have different types, which this engine does not run");
-        L.gu_type = tg.type;
-        L.gu_stride = L.gu_bytes = home(tg).payload(tg) / (size_t) n_expert_;
-        home(tu).payload(tu);
-        L.exp_gate = home(tg).data(tg);
-        L.exp_up = home(tu).data(tu);
+        auto exps = [&](const char* n, int64_t n_in, int64_t rows) -> const TensorInfo& {
+            const TensorInfo* t = tensor(il, n);
+            if (!t) throw std::runtime_error("the GGUF has no tensor " + blk(il, n));
+            if (t->shape.size() != 3 || (int64_t) t->shape[0] != n_in || (int64_t) t->shape[1] != rows ||
+                (int64_t) t->shape[2] != n_expert_)
+                throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected [" + std::to_string(n_in) + ", " +
+                                         std::to_string(rows) + ", " + std::to_string(n_expert_) + "]");
+            return *t;
+        };
+        const TensorInfo& td = exps("ffn_down_exps.weight", n_ff_exp_, n_embd_);
+        L.d_type = td.type;
+        L.d_bytes = home(td).payload(td) / (size_t) n_expert_;
+        L.exp_down = home(td).data(td);
+        if (tensor(il, "ffn_gate_up_exps.weight")) {
+            const TensorInfo& gu = exps("ffn_gate_up_exps.weight", n_embd_, 2 * n_ff_exp_);
+            L.gu_type = gu.type;
+            L.gu_stride = home(gu).payload(gu) / (size_t) n_expert_;
+            L.gu_bytes = L.gu_stride / 2;
+            L.exp_gate = home(gu).data(gu);
+            L.exp_up = L.exp_gate + L.gu_bytes;
+        } else {
+            const TensorInfo& tg = exps("ffn_gate_exps.weight", n_embd_, n_ff_exp_);
+            const TensorInfo& tu = exps("ffn_up_exps.weight", n_embd_, n_ff_exp_);
+            if (tg.type != tu.type)
+                throw std::runtime_error(tg.name + " and " + tu.name +
+                                         " have different types, which this engine does not run");
+            L.gu_type = tg.type;
+            L.gu_stride = L.gu_bytes = home(tg).payload(tg) / (size_t) n_expert_;
+            home(tu).payload(tu);
+            L.exp_gate = home(tg).data(tg);
+            L.exp_up = home(tu).data(tu);
+        }
+        L.d_stride = L.d_bytes;
     }
     std::string err;
     if (!cpu_expert_types_ok((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, err))
@@ -1479,7 +1517,7 @@ void Engine::fill_expert_cache() {
         const size_t e = (size_t) c.e;
         h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
         h2d(s + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-        h2d(s + 2 * L.gu_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
+        h2d(s + 2 * L.gu_bytes, L.exp_down + e * L.d_stride, L.d_bytes);
         L.slot[e] = s;
         ++cached_;
     }
@@ -1706,7 +1744,7 @@ int Engine::grow_cache(size_t bytes) {
                 uint8_t* dst = h + off[k];
                 if (idx % 3 == 0) put(dst, L.exp_gate + e * L.gu_stride, L.gu_bytes);
                 else if (idx % 3 == 1) put(dst + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-                else put(dst + 2 * L.gu_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
+                else put(dst + 2 * L.gu_bytes, L.exp_down + e * L.d_stride, L.d_bytes);
             });
             for (size_t k = 0; k < cnt; ++k) {
                 const Cand& c = taken[ti + k];
@@ -1731,7 +1769,7 @@ int Engine::grow_cache(size_t bytes) {
             const size_t e = (size_t) c.e;
             h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
             h2d(s + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-            h2d(s + 2 * L.gu_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
+            h2d(s + 2 * L.gu_bytes, L.exp_down + e * L.d_stride, L.d_bytes);
             L.slot[e] = s;
             ++cached_;
         }
@@ -1868,11 +1906,11 @@ void Engine::follow_loop() {
         if (stream_stage_on()) {
             stage_copy_streaming(s->pinned, L.exp_gate + e * L.gu_stride, gu);
             stage_copy_streaming(s->pinned + gu, L.exp_up + e * L.gu_stride, gu);
-            stage_copy_streaming(s->pinned + 2 * gu, L.exp_down + e * L.d_bytes, L.d_bytes);
+            stage_copy_streaming(s->pinned + 2 * gu, L.exp_down + e * L.d_stride, L.d_bytes);
         } else {
             std::memcpy(s->pinned, L.exp_gate + e * L.gu_stride, gu);
             std::memcpy(s->pinned + gu, L.exp_up + e * L.gu_stride, gu);
-            std::memcpy(s->pinned + 2 * gu, L.exp_down + e * L.d_bytes, L.d_bytes);
+            std::memcpy(s->pinned + 2 * gu, L.exp_down + e * L.d_stride, L.d_bytes);
         }
         cudaError_t err = cudaMemcpyAsync(s->slot, s->pinned, 2 * gu + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
         if (err == cudaSuccess) err = cudaEventRecord(s->done, cs(swap_st_));
@@ -2192,6 +2230,7 @@ void Engine::load(const Options& o) {
     for (const Layer& L : layers_) {
         if (!L.moe) continue;
         spans.emplace_back(L.exp_gate, (size_t) n_expert_ * L.gu_stride);
+        if (gg_->is_basalt()) continue;   // a pack's expert is one blob: gate | up | down all lie inside that span
         if (L.gu_stride == L.gu_bytes) spans.emplace_back(L.exp_up, (size_t) n_expert_ * L.gu_bytes);
         spans.emplace_back(L.exp_down, (size_t) n_expert_ * L.d_bytes);
     }
@@ -2786,7 +2825,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 host_e[n_host] = (int32_t) e;
                 host_k[n_host] = k;
                 host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.gu_stride,
-                                  L.exp_down + e * L.d_bytes, w[k], t};
+                                  L.exp_down + e * L.d_stride, w[k], t};
             }
         }
         // Strata's STRATA_ROUTE_TAIL_SKIP: an expert outside VRAM that every token here ranks at tail_skip or later
@@ -3077,7 +3116,7 @@ bool Engine::bell_job(uint32_t seq) {
         const int row = h_bell_->row[j];
         if (id < 0 || id >= n_expert_ || row < 0 || row >= rows) continue;
         const size_t e = (size_t) id;
-        host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.gu_stride, L.exp_down + e * L.d_bytes,
+        host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.gu_stride, L.exp_down + e * L.d_stride,
                           h_bell_->w[j], row};
     }
     if (n_host > 0) {
@@ -3154,7 +3193,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
             const size_t j = (size_t) i / 3, e = (size_t) experts[(size_t) j0 + j];
             if (i % 3 == 0) put(h + j * gu2, L.exp_gate + e * L.gu_stride, L.gu_bytes);
             else if (i % 3 == 1) put(h + j * gu2 + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-            else put(h + c * gu2 + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
+            else put(h + c * gu2 + j * L.d_bytes, L.exp_down + e * L.d_stride, L.d_bytes);
         };
         (alone ? *stagers_ : *workers_).run((int) (3 * c), copy);
         ck(cudaMemcpyAsync(stage_ + (size_t) j0 * gu2, h, c * gu2, cudaMemcpyHostToDevice, cs(stream)),
@@ -3386,7 +3425,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             continue;
         }
         if (on_cpu_[e]) {   // by token, as cpu_experts() takes them, and nothing of it in the card's sum
-            host_.push_back({L.exp_gate + e * L.gu_stride, L.exp_up + e * L.gu_stride, L.exp_down + e * L.d_bytes,
+            host_.push_back({L.exp_gate + e * L.gu_stride, L.exp_up + e * L.gu_stride, L.exp_down + e * L.d_stride,
                              w[i], i / n_used_});
             w[i] = 0.f;
             continue;

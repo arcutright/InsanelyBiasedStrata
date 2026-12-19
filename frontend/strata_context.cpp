@@ -5,6 +5,7 @@
 
 #include "strata_context.hpp"
 #include "engine.hpp"
+#include "basalt_vocab.hpp"
 #include "hy4_vocab.hpp"
 #include "inkling.hpp"
 #ifdef STRATA_INKLING_PACK
@@ -564,6 +565,12 @@ struct strata_context_impl {
             }
         }
         if (want <= 0) {
+            if (is_basalt_pack(p.model.path)) {
+                err = "vision is not supported for .basalt packs: the front end reads the model's vocabulary and "
+                      "chat template from the pack, but the picture path needs the projector's GGUF checked against "
+                      "a GGUF model; serve the model's GGUF for vision, or run the pack text-only";
+                return false;
+            }
             err = "cannot read the model's embedding width from " + p.model.path;
             return false;
         }
@@ -1649,6 +1656,12 @@ bool strata_context::load(common_params & params, std::string & err) {
     // the vocabulary and the chat template, from the GGUF's metadata; no tensor is read
     llama_model_params mparams = llama_model_default_params();
     mparams.vocab_only = true;
+    if (is_basalt_pack(params.model.path)) {
+        // A .basalt pack is not a GGUF: its metadata lives in its meta section.  load_basalt_vocab rebuilds
+        // a gguf_context from it and makes the same two attempts as the GGUF path below.
+        I.model = load_basalt_vocab(params.model.path, mparams, err);
+        if (!I.model) return false;
+    } else
 #ifdef STRATA_HY4_VOCAB
     if (I.engine_is_hy4) {
         I.model = load_hy4_vocab(params.model.path, mparams, err);

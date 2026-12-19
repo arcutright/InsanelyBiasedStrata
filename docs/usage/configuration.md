@@ -41,7 +41,7 @@ spawns and never expose a port. It adds `--serve` to the engine args itself.
 | Flag | Meaning |
 |---|---|
 | `--engine PATH` | Engine binary. A bare name (`strata-poly`) is looked up beside the front end - so the shipped `build/bin` set works from any working directory, and the arch-120 engine at `bench/builds/<tag>/bin/strata-poly.exe` is just a path. |
-| `-m`, `--model FILE` | Vocabulary and chat template come from this file: a GGUF, or a Hy4 or Inkling `.strata` text checkpoint. For split GGUFs pass shard 1 - the engine opens the other shards from its name. |
+| `-m`, `--model FILE` | Vocabulary and chat template come from this file: a GGUF, a [.basalt pack](model-files.md#basalt-packs), or a Hy4 or Inkling `.strata` text checkpoint. For split GGUFs pass shard 1 - the engine opens the other shards from its name. |
 
 ### HTTP server and sampling (llama-server options)
 
@@ -85,7 +85,7 @@ The engines this build ships (`build\bin`):
 
 | Engine | Runs | Model input |
 |---|---|---|
-| `strata-poly` | the everyday CUDA engine: `qwen4exp(_loop)`, `qwen35moe`, `gemma4`, `deepseek4`, `lfm2moe`, `glm5-next`, `bailingmoe3(_loop)` | a GGUF, read in place (`--model`) |
+| `strata-poly` | the everyday CUDA engine: `qwen4exp(_loop)`, `qwen35moe`, `gemma4`, `deepseek4`, `lfm2moe`, `glm5-next`, `bailingmoe3(_loop)` | a GGUF or a [.basalt pack](model-files.md#basalt-packs), read in place (`--model`) |
 | `strata` | Qwen3.8-Flash-Next packs only (the first engine, unchanged) | a pack directory (`--pack`) |
 | `strata-dsv41` | DeepSeek V4 Flash (`maya-ds4`) | a pack directory (`--pack`) |
 | `strata-hy4`, `strata-inkling`, `strata-ik2` | macOS / Metal (and `strata-ik2` on Windows via `build.ps1 inkling`) | a `.strata` text checkpoint |
@@ -104,7 +104,7 @@ before copying a flag sideways - the defaults and a few spellings
 
 | Flag | Meaning (per-engine differences noted) |
 |---|---|
-| Model input | `strata-poly --model FILE.gguf`; `strata --pack DIR` (plus `--ple-gguf`, which without it *silently skips layer 1's PLE* and changes every number downstream); `strata-dsv41 --pack DIR/maya-ds4`. |
+| Model input | `strata-poly --model FILE.gguf` (or a [.basalt pack](model-files.md#basalt-packs), read in place); `strata --pack DIR` (plus `--ple-gguf`, which without it *silently skips layer 1's PLE* and changes every number downstream); `strata-dsv41 --pack DIR/maya-ds4`. |
 | `--serve` | Long-lived process speaking the line protocol on stdin/stdout (what the front end spawns). Not HTTP. |
 | One-shot mode | `strata-poly`/`strata` `--tokens ID,ID,...` (`strata` also `--tokens-file PATH`); `strata-dsv41` `--ids I,J,...`. `--max-new N` caps the answer (default 16 on `strata`). |
 | `--max-context N` | Attention-cache capacity. Defaults differ: 8192 (`strata-poly`), 4096 (`strata`). |
@@ -124,7 +124,7 @@ regardless of engine; engine-side, `strata` also reads the turn tokens
 ### strata-poly (the everyday CUDA engine)
 
 ```
-strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])
+strata-poly --model FILE.gguf|.basalt (--serve | --tokens ID,ID,... [--max-new N])
 ```
 
 #### Basics
@@ -325,9 +325,9 @@ Single-GPU Qwen4-35B, 32k context, served (what the bench runs, apart from
 its own fixed port):
 
 ```powershell
-.\build\bin\unbiased-strata.exe --engine strata-poly -m D:\models\Qwen4-35B-A3B-00001-of-00002.gguf \
+.\build\bin\unbiased-strata.exe --engine strata-poly -m Qwen4-35B-A3B-00001-of-00002.gguf \
     --host 127.0.0.1 --port 8080 `
-    -- --model D:\models\Qwen4-35B-A3B-00001-of-00002.gguf --max-context 32768 --serve
+    -- --model Qwen4-35B-A3B-00001-of-00002.gguf --max-context 32768 --serve
 ```
 
 The same with the doorbell path off (a workaround for one consumer-Blackwell
@@ -335,8 +335,8 @@ crash, not a normal tuning knob):
 
 ```powershell
 $env:STRATA_QWEN4_BELL = "0"
-.\build\bin\unbiased-strata.exe --engine strata-poly -m D:\models\Qwen4-35B-A3B-00001-of-00002.gguf \
-    -- --model D:\models\Qwen4-35B-A3B-00001-of-00002.gguf --max-context 32768 --serve
+.\build\bin\unbiased-strata.exe --engine strata-poly -m Qwen4-35B-A3B-00001-of-00002.gguf \
+    -- --model Qwen4-35B-A3B-00001-of-00002.gguf --max-context 32768 --serve
 ```
 
 AMD HIP, two cards (from the README's AMD section):
