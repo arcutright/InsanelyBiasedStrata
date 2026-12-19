@@ -118,7 +118,9 @@ def build_cell(n_tokens: int) -> str:
         parts.append(block)
         size += len(block)
         i += 1
-    return (HEADER + "".join(parts))[:target_chars]
+    # No final slice: the loop stops as soon as the target is reached, so the
+    # last problem block stays intact (output may exceed target by <1 block).
+    return HEADER + "".join(parts)
 
 
 def main():
