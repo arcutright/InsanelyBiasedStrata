@@ -185,8 +185,18 @@ bool parse_ids(const char* s, std::vector<int32_t>& out) {
         char* end = nullptr;
         const long long v = std::strtoll(s, &end, 10);
         if (end == s || v < 0 || v > INT32_MAX) return false;
-        out.push_back((int32_t) v);
-        s = end;
+        // A range "a-b" expands to a, a+1, .. b, so a long prompt needs one short token instead of a huge list.
+        const char* dash = end;
+        while (*dash == ' ') ++dash;
+        if (*dash == '-') {
+            const long long b = std::strtoll(dash + 1, &end, 10);
+            if (end == dash + 1 || b < v || b > INT32_MAX) return false;
+            for (long long t = v; t <= b; ++t) out.push_back((int32_t) t);
+            s = end;
+        } else {
+            out.push_back((int32_t) v);
+            s = end;
+        }
         while (*s == ' ') ++s;
         if (*s == ',') ++s;
         else if (*s != '\0') return false;

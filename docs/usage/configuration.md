@@ -132,7 +132,7 @@ strata-poly --model FILE.gguf|.basalt (--serve | --tokens ID,ID,... [--max-new N
 | Flag | Default | Meaning |
 |---|---|---|
 | `--serve` | | Serve mode: line protocol on stdin/stdout (the front end spawns this; see [http.md](http.md#the-engine-line-protocol-not-http)). |
-| `--tokens ID,...` / `--max-new N` | | One-shot token-id completion. |
+| `--tokens ID,...` / `--max-new N` | | One-shot token-id completion. A run `a-b` in the list expands to a,a+1,..,b, so a long prompt is one short token instead of a huge comma list. |
 | `--threads N` | ~cores | CPU threads for the experts that are not in VRAM (fewer on a hybrid CPU). |
 | `--any-node` | off | On a multi-NUMA PC, let CPU threads run on any node (default: the node whose memory holds most experts). |
 | `--version` | | Print version and exit. |
