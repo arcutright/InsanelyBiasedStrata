@@ -966,7 +966,13 @@ void Engine::trim_total_cap() {
     ck(cudaMemGetInfo(&free_b, &total_b), "vram budget");
     const size_t used_b = total_b > free_b ? total_b - free_b : 0;
     const size_t cap_b = (size_t) opt_.vram_budget_mib << 20;
-    if (used_b > cap_b) shrink_cache(used_b - cap_b);   // trim experts until actual usage is under the ceiling
+    // The card reports a release late (the pieces are gone but free does not move until the next map/unmap),
+    // so the target is bookkept, not measured: everything that is not the arena must stay, and the arena
+    // takes only what is left of the ceiling.
+    const size_t base = used_b > arena_.mapped ? used_b - arena_.mapped : 0;
+    const size_t head = (size_t) reserve_mib_ << 20;   // for the launches and kv that come after the trim
+    const size_t target = cap_b > base + head + (size_t(1) << 30) ? cap_b - base - head - (size_t(1) << 30) : 0;
+    while (arena_.mapped > target) shrink_cache(arena_.mapped - target);
 }
 
 void Engine::shrink_cache(size_t bytes) {
@@ -1566,6 +1572,12 @@ void Engine::fill_expert_cache() {
     // sized again (resize_cache()), it is no larger than load() made it, or than its addresses with VMM
     const size_t most = vmm_ ? std::min(all, total_b) : full_bytes_ > 0 ? full_bytes_ : all;
     size_t arena = std::min({all, free_b - reserve, arena_.base ? arena_.reserved - 256 : most});
+    if (opt_.vram_budget_mib >= 0) {   // start at half the headroom; the loop below climbs to the ceiling in
+        const size_t cap_b = (size_t) opt_.vram_budget_mib << 20;   // steps, measuring what the card has taken
+        const size_t used_b = total_b > free_b ? total_b - free_b : 0;   // each time, so the cap is never crossed
+        const size_t base = used_b > arena_.mapped ? used_b - arena_.mapped : 0;
+        arena = std::min(arena, cap_b > base + reserve ? (cap_b - base - reserve) / 2 : 0);
+    }
     if (arena == 0) return;
     if (vmm_) {   // in pieces, so that it can give some up to the attention caches (shrink_cache()) and grow
         if (!arena_.base) vmm_reserve(arena_, most + 256);   // addresses only: grow_cache() maps more of them
@@ -1618,6 +1630,16 @@ void Engine::fill_expert_cache() {
         h2d(s + L.g_bytes(e) + L.u_bytes(e), L.exp_down + L.d_off(e), L.d_bytes_of(e));
         L.slot[e] = s;
         ++cached_;
+    }
+    if (opt_.vram_budget_mib >= 0) {   // climb the ceiling in steps, bookkept not probed: the card reports a
+        const size_t cap_b = (size_t) opt_.vram_budget_mib << 20;   // fresh map late, so a probe reads just-mapped
+        const size_t step = size_t(256) << 20;   // pieces as free and climbs past the cap; base + mapped is exact
+        const size_t base = (total_b > free_b ? total_b - free_b : 0) - arena_.mapped;
+        const size_t head = reserve + (size_t(1) << 30);   // +1 GiB for the kv/launch buffers that land after the fill
+        for (;;) {
+            if (base + arena_.mapped + step + head > cap_b) break;
+            if (grow_cache(step) == 0) break;
+        }
     }
     if (full_bytes_ == 0) {
         full_bytes_ = arena;
@@ -1718,7 +1740,18 @@ bool Engine::mind_card_vram() {
         held_is_budget();
         return true;
     }
-    return free >= keep + (int64_t) (kArenaPiece >> 20) && grow_cache(size_t(free - keep) << 20) > 0;
+    size_t grow = size_t(free - keep) << 20;
+    if (opt_.vram_budget_mib >= 0) {   // the ceiling holds during the run too: what the cache was not told at
+        const size_t cap_b = (size_t) opt_.vram_budget_mib << 20;   // trim adds afterwards comes out of it now
+        const size_t used_b = total_b > free_b ? total_b - free_b : 0;
+        if (used_b > cap_b) {
+            shrink_cache(used_b - cap_b);
+            held_is_budget();
+            return true;
+        }
+        grow = std::min(grow, cap_b - used_b);   // climb to the ceiling, not past it
+    }
+    return free >= keep + (int64_t) (kArenaPiece >> 20) && grow_cache(grow) > 0;
 }
 
 // The cache's VRAM and the attention caches' as they are now become the budget cover() keeps them to.
