@@ -960,6 +960,15 @@ void Engine::settle_swaps() {
 // The expert cache gives up `bytes` or a little more from its end, and loads nothing again: the experts whose
 // slots lie there and that were used more than cached ones before the cut take those ones' slots, as follow()
 // ranks them, and the others leave the cache.
+void Engine::trim_total_cap() {
+    if (opt_.vram_budget_mib < 0) return;
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "vram budget");
+    const size_t used_b = total_b > free_b ? total_b - free_b : 0;
+    const size_t cap_b = (size_t) opt_.vram_budget_mib << 20;
+    if (used_b > cap_b) shrink_cache(used_b - cap_b);   // trim experts until actual usage is under the ceiling
+}
+
 void Engine::shrink_cache(size_t bytes) {
     // STRATA_FREEZE_EXPERTS: a frozen answer reads a cache that never changes.  shrink_cache() would move
     // experts between slots mid-answer (cover() calls it when the attention caches grow, and mind_vram() when
@@ -4426,6 +4435,13 @@ bool apply_option_kv(Options& o, const char* key, const char* val, std::string* 
         if (!need_int(cap) || cap < -1)
             return fail(std::string("invalid vram_cap_mib value '") + val + "' (must be >= -1)");
         o.vram_cap_mib = cap;
+        return true;
+    }
+    if (k == "vram_budget_mib") {
+        int cap = 0;
+        if (!need_int(cap) || cap < -1)
+            return fail(std::string("invalid vram_budget_mib value '") + val + "' (must be >= -1)");
+        o.vram_budget_mib = cap;
         return true;
     }
 

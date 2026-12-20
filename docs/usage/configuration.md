@@ -142,7 +142,8 @@ strata-poly --model FILE.gguf|.basalt (--serve | --tokens ID,ID,... [--max-new N
 | Flag | Default | Meaning |
 |---|---|---|
 | `--vram-reserve-mib N` | auto | VRAM left free beside the expert cache (min 256). The auto rule keeps a slice of the card whole, sized by the card and by how close free RAM is to the model's size. |
-| `--vram-cap-mib N` | off | Treat the card as N MiB whatever it has - keeps the expert split identical run to run (tests). Env: `STRATA_VRAM_CAP_MIB`. |
+| `--vram-cap-mib N` | off | Treat the card as N MiB whatever it has - keeps the expert split identical run to run (tests). Env: `STRATA_VRAM_CAP_MIB`. Bounds the expert-cache sizing only; dense weights and KV/scratch still add on top. |
+| `--vram-budget-mib N` | off | Hard total-VRAM ceiling in MiB, counting context + non-expert allocations: after load the expert cache is trimmed until actual usage is at or under N, so total VRAM (and every benchmark) is repeatable regardless of host load. |
 | `--layer-split S` | first card | Spread layers across CUDA devices: `auto` by free VRAM, or first layer of each later card (`20` or `20,30`). See [SECOND_GPU.md](../SECOND_GPU.md). |
 | `--expert-swaps N` | 64 | While answering, up to N still-used non-VRAM experts stream in, replacing less-used cached ones; 0 freezes the cache. |
 | `--tail-skip N` | 0 | Drop a non-VRAM expert that every token of a window ranks N+1-or-later: faster, answers move a little (setup gives Qwen3.6 `6`). Env: `STRATA_ROUTE_TAIL_SKIP`. |

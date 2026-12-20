@@ -105,6 +105,7 @@ struct Options {
     int halves = -1;              ///< -1: env STRATA_POLY_HALVES fallback; 0/1: per-instance override
     int stream_stage = -1;        ///< -1: env STRATA_POLY_STREAM_STAGE fallback; 0/1: per-instance override
     int vram_cap_mib = -1;        ///< -1: env STRATA_VRAM_CAP_MIB / uncapped; >=0: cap card VRAM budget in MiB
+    int vram_budget_mib = -1;     ///< -1: uncapped; >=0: hard total-VRAM ceiling in MiB, incl. context + non-expert
 };
 
 /// Apply a key/value option pair (a command-line flag or a host's key) into `o`: the key is a flag's name, with or
@@ -336,6 +337,9 @@ public:
     /// first card's reserve and the least that one of them has free.
     int reserve_mib() const { return reserve_mib_; }
     int64_t vram_free_mib() const;
+    /// Enforce opt_.vram_budget_mib as a hard total-VRAM ceiling: trim the expert cache until actual usage
+    /// (dense + experts + caches + scratch) is at or under the cap.  No-op when the cap is < 0.
+    void trim_total_cap();
     /// The expert cache sized again, to leave `mib` of VRAM free (below 0: what load() left), and filled with the
     /// experts used most so far.  Without VMM it gets no larger than load() made it.  Between calls that feed
     /// tokens: the experts it gives up are computed on the CPU from then on, as any expert outside it.

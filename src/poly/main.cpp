@@ -1059,6 +1059,8 @@ void usage() {
                  "                         later card, as 20 or 20,30 (default: the first card alone)\n"
                  "  --expert-profile FILE  expert use counts: read to choose the cached experts, written back on\n"
                  "                         exit and by --serve after an answer, every 10 s at most\n"
+                 "  --vram-budget-mib N   hard total-VRAM ceiling in MiB, incl. context + non-expert allocations;\n"
+                 "                         trims the expert cache after load to stay under it (repeatable benches)\n"
                  "  --vram-cap-mib N       treat the card as having N MiB of VRAM, whatever it has (a test knob\n"
                  "                         that keeps the expert split the same from run to run; also\n"
                  "                         STRATA_VRAM_CAP_MIB)\n"
@@ -1191,7 +1193,7 @@ int main(int argc, char** argv) {
                    a == "--no-draft" || a == "--draft-head-q4" || a == "--dump-layers") {
             set_opt(a.c_str(), "1");
         } else if (a == "--model" || a == "--max-context" || a == "--threads" || a == "--vram-reserve-mib" ||
-                   a == "--vram-cap-mib" || a == "--expert-profile" || a == "--kv" || a == "--window" ||
+                   a == "--vram-cap-mib" || a == "--vram-budget-mib" || a == "--expert-profile" || a == "--kv" || a == "--window" ||
                    a == "--draft-model" || a == "--expert-swaps" || a == "--tail-skip" || a == "--loop-count" ||
                    a == "--layer-split" || a == "--batch" || a == "--slots" || a == "--draft-vocab" || a == "--draft-vocab-file" ||
                    a == "--prompt-batch" || a == "--stage-mib" || a == "--stage-read-mib" || a == "--stage-ahead" ||
@@ -1258,6 +1260,7 @@ int main(int argc, char** argv) {
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;
+        engine.trim_total_cap();   // hard total-VRAM ceiling, incl. context + non-expert allocations
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
                      engine.threads());
