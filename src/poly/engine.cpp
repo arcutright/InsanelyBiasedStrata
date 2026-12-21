@@ -563,7 +563,7 @@ Engine::~Engine() {
     vmm_free(stage_map_);
     vmm_free(prompt_map_);
     for (void* p : host_allocs_) cudaFreeHost(p);
-    for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_bell_})
+    for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_rr_, ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_bell_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void* e : ev_row_)
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -2676,7 +2676,7 @@ void Engine::alloc() {
             stage_ = (uint8_t*) dmalloc(stage_bytes_ + 256 + kTail, "the expert staging buffer");
         }
         for (int b = 0; b < 2; ++b) h_stage_[b] = (uint8_t*) hmalloc(chunk_bytes_, "pinned memory");
-        for (void** e : {&ev_stage_[0], &ev_stage_[1], &ev_ahead_, &ev_free_}) {
+        for (void** e : {&ev_stage_[0], &ev_stage_[1], &ev_ahead_, &ev_free_, &ev_rr_}) {
             cudaEvent_t ev = nullptr;
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
             *e = ev;
@@ -3478,7 +3478,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
 // L.ahead before it knows the routing, on a stream of its own, so the upload runs under the layer's attention.
 // A call that copies only the experts it routes to leaves a share of them to the CPU, which computes them while
 // the others are copied: the share that had the two take about as long (Options::cpu_share).
-void Engine::moe_rows(Layer& L, int il, int n) {
+void Engine::moe_rows(Layer& L, int il, int n, int row0) {
     const int rr = n * n_used_;
     const size_t cap = (size_t) rows_ * n_used_;
     const bool ahead = opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
@@ -3541,7 +3541,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
 
     const Clock::time_point t0 = Clock::now();
-    ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+    // The router's copy lands on up_; the kernels that read it run on st_.  Order the streams instead of
+    // blocking the host on the event (a cudaEventSynchronize here stalled ~2 ms per MoE call).
+    ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_, 0), "router");
     if (ahead && !early && !freeze_experts_) route_ms_ = ms_since(t0);
     stats_.route_wait_ms += ms_since(t0);
 
@@ -3713,7 +3715,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
     const size_t tab_ints = 3 * cap + 3 * (size_t) n_expert_ + 3 + kClasses * cb_row +
                             (n_st > 1 ? (size_t) (2 * n_st) * sb_row : 0);
-    ck(cudaMemcpyAsync(tab_, h_tab_, tab_ints * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "expert rows");
+    // Synchronous, not async: an interleaved prompt runs two moe_rows close together, and the next one refills
+    // h_tab_ on the host.  An async copy would let that overwrite land while this call's table is still in
+    // flight, and the MMQ would read the other chunk's bounds.  The table is a few KB, so the wait is ~10 us.
+    ck(cudaMemcpy(tab_, h_tab_, tab_ints * sizeof(int32_t), cudaMemcpyHostToDevice), "expert rows");
 
     const int rc = bounds[n_cached];   // the rows of the cached experts
     if (answer) {   // an answer's window: counted as decoding, the staged rows as misses
@@ -3817,6 +3822,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         const int from = mine && kept < 0 ? 1 : 0;
         holds = early ? 0 : kept;
+        bool first_copy = true;
         for (int turn = 0; turn < n_round; ++turn) {
             const int r = kept < 0 ? (turn + from) % n_round : turn == 0 ? kept : turn - (turn <= kept ? 1 : 0);
             const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
@@ -3838,7 +3844,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "expert staging");
                     ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
                 } else {
-                    stage(L, group_.data() + g0, m, st_, n_cpu > 0 || answer);
+                    // The copy goes on the upload stream so it does not queue behind st_'s kernel queue; the
+                    // compute stream takes it up when it lands.  A round after the first reuses the buffer, so
+                    // it waits the round before's MMQ (ev_rr_) instead of the layer's ev_free_.
+                    ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) (first_copy ? ev_free_ : ev_rr_), 0), "expert staging");
+                    stage(L, group_.data() + g0, m, up_, n_cpu > 0 || answer);
+                    ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "expert staging");
+                    ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
+                    first_copy = false;
                 }
                 holds = r;
             }
@@ -3884,6 +3897,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                                   n_embd_, st_, w4 ? ys2_ : nullptr);
                 }
             }
+            ck(cudaEventRecord((cudaEvent_t) ev_rr_, cs(st_)), "expert staging");
         }
         ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
     };
@@ -4169,6 +4183,12 @@ void Engine::run(const int32_t* tokens, int n) {
         const Layer& L = layers_[(size_t) st.il];
         return L.fixed && (!L.moe || ((bell_ || L.full_cached) && L.card == 1));
     };
+    // A prompt of two or more prompt-sized chunks: interleave the chunks with a one-layer offset, so chunk B's
+    // layer head goes in between chunk A's expert kernels, as basalt's pipeline chains chunks through layers.
+    // Chunk B's rows are the call's last n - n / 2, at a shift of n / 2; the shift moves the row buffers and
+    // pos_ together, so attention and routing see the chunk's own rows and positions.  Only for a prompt batch
+    // on the card's MoE: a window or a replayed pair has its own path, and a bell serves between launches.
+    const bool chunked = mmq_ && n >= 2 * kStageRows && !windowed_ && !replay && !bell_;
     for (size_t si = 0; si < sched.size();) {
         if (card && replay && fuse_ok(sched[si])) {
             size_t sj = si + 1;
@@ -4212,6 +4232,44 @@ void Engine::run(const int32_t* tokens, int n) {
                 si = sj;
                 continue;
             }
+        }
+        if (chunked) {
+            const int h = n / 2;
+            bool shifted = false;
+            const auto step = [&](size_t k, int m, bool b) {
+                const ExecStep& st = sched[k];
+                if (st.pass_start) on_loop_pass(st.pass, m);
+                set_loop_pass(st.pass);
+                Layer& L = layers_[(size_t) st.il];
+                if (b) {
+                    shift_rows(h);
+                    shifted = true;
+                }
+                up(st.il, m, (size_t) st.pass * base_recs + (size_t) (m - 1));
+                if (L.moe) {
+                    if (batched(L, m)) moe_rows(L, st.il, m);
+                    else if (!on_card(st.il, m, (size_t) st.pass * base_recs + (size_t) (m - 1)) &&
+                             moe(L, st.il, m))
+                        moe_add(m);
+                    tail(st.il, m, (size_t) st.pass * base_recs + (size_t) (m - 1));
+                }
+                if (b) {
+                    shift_rows(-h);
+                    shifted = false;
+                }
+                if (st.layer_done) on_loop_layer_done(st.il, st.pass, m);
+            };
+            try {
+                for (size_t k = 0; k < sched.size(); ++k) {
+                    step(k, h, false);
+                    if (k > 0) step(k - 1, n - h, true);   // B one layer behind A
+                }
+                step(sched.size() - 1, n - h, true);
+            } catch (...) {
+                if (shifted) shift_rows(-h);
+                throw;
+            }
+            break;
         }
         const ExecStep& st = sched[si];
         if (st.pass_start) on_loop_pass(st.pass, n);

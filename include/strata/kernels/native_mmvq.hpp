@@ -189,6 +189,9 @@ void native_rowscale_epilogue(float* y, const void* scales, const unsigned int* 
                               int ncols, void* stream);
 void native_qgemm(void* cublas_handle, int ggml_type, const void* w, const void* xq, float* y, int n_in, int n_out,
                   int ncols);
+/// int8 prompt projection with the per-row scale epilogue fused: y[c,j] = (w·xq)[c,j] * sc[j] * amax/127.
+void native_qgemm_rowscale(const signed char* w, const signed char* xq, const float* sc, const unsigned int* amax,
+                           float* y, int n_in, int n_out, int ncols, void* stream);
 /// S26 STRATA_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / input, in ONE launch,
 /// bitwise the two calls; w2 has n_out2 rows (0: n_out). Returns false (nothing launched) where that is not the case
 /// (Q8_0, 2-8 columns only).

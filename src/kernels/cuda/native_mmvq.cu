@@ -3429,6 +3429,53 @@ void native_mmvq_rowscale_i8(const void* w, const void* sc, const signed char* x
         (const signed char*) w, sc, xq, amax, y, n_in, n_out, ncols);
 }
 
+// y [n_out, ncols] = (w [n_out, n_in] int8) x (xq [n_in, ncols] int8), each output row j scaled by
+// sc[j] * amax/127 — the prompt's int8 projection with the row-scale epilogue fused in, so y is written once
+// (the separate rowscale_epilogue re-read it, ~424 ms of a 4096-token prefill).  Smem-tiled 32x32 outputs, k-step
+// 64; w's tile is row-major (k contiguous) and xq's tile is stored transposed (k contiguous per column) so dp4a
+// runs on contiguous bytes of both.  Aims at cublas speed while absorbing the epilogue.
+__global__ void __launch_bounds__(256) qgemm_rowscale_kernel(const signed char* __restrict__ w,
+                                                             const signed char* __restrict__ xq,
+                                                             const float* __restrict__ sc,
+                                                             const unsigned int* __restrict__ amax, float* __restrict__ y,
+                                                             int n_in, int n_out, int ncols) {
+    const int j0 = blockIdx.y * 32, c0 = blockIdx.x * 32;
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    const float xs = __uint_as_float(*amax) / 127.f;
+    __shared__ signed char Ws[32][64], Xs[32][64];
+    float acc[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
+    for (int k0 = 0; k0 < n_in; k0 += 64) {
+        const int tid = threadIdx.x;
+        for (int i = tid; i < 32 * 64; i += 256) {   // w tile: row j0+r, k contiguous
+            const int r = i / 64, k = i % 64;
+            Ws[r][k] = (j0 + r < n_out && k0 + k < n_in) ? w[(size_t) (j0 + r) * n_in + k0 + k] : 0;
+        }
+        for (int i = tid; i < 32 * 64; i += 256) {   // xq tile transposed: col c0+c, k contiguous
+            const int c = i / 64, k = i % 64;
+            Xs[c][k] = (c0 + c < ncols && k0 + k < n_in) ? xq[(size_t) (k0 + k) * ncols + c0 + c] : 0;
+        }
+        __syncthreads();
+        for (int k = 0; k < 64; k += 4)
+            for (int a = 0; a < 2; ++a)
+                for (int b = 0; b < 2; ++b) {
+                    const int j = ty * 2 + a, c = tx * 2 + b;
+                    acc[a][b] += (float) STRATA_DP4A(*(const int*) &Ws[j][k], *(const int*) &Xs[c][k], 0);
+                }
+        __syncthreads();
+    }
+    for (int a = 0; a < 2; ++a)
+        for (int b = 0; b < 2; ++b) {
+            const int j = j0 + ty * 2 + a, c = c0 + tx * 2 + b;
+            if (j < n_out && c < ncols) y[(size_t) c * n_out + j] = acc[a][b] * sc[j] * xs;
+        }
+}
+
+void native_qgemm_rowscale(const signed char* w, const signed char* xq, const float* sc, const unsigned int* amax,
+                           float* y, int n_in, int n_out, int ncols, void* stream) {
+    qgemm_rowscale_kernel<<<dim3((unsigned) ((ncols + 31) / 32), (unsigned) ((n_out + 31) / 32)), 256, 0,
+                            (cudaStream_t) stream>>>(w, xq, sc, amax, y, n_in, n_out, ncols);
+}
+
 // Per-tensor quantize of the prompt's activations to the weight's type (int8 at amax/127, E4M3 at amax/448).
 __global__ void amax_rowscale_kernel(const float* x, int n, unsigned int* amax) {
     atomicMax(amax, __float_as_uint(fabsf(x[blockIdx.x * blockDim.x + threadIdx.x])));

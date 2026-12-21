@@ -575,7 +575,7 @@ protected:
     template <class F>
     void* record(F&& work);
     void* record_fn(const std::function<void()>& work);
-    void moe_rows(Layer& L, int il, int n);
+    void moe_rows(Layer& L, int il, int n, int row0 = 0);
     void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false);
     void mind_memory();
     void follow(int written);
@@ -852,6 +852,7 @@ protected:
     void* up_ = nullptr;                          ///< the stream of the uploads that start before the routing
     void* ev_ahead_ = nullptr;                    ///< marks the last of them
     void* ev_free_ = nullptr;                     ///< marks a layer's last read of the staging buffer
+    void* ev_rr_ = nullptr;                       ///< marks a staging round's last MMQ, for the next round's copy
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
     int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
     std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's
