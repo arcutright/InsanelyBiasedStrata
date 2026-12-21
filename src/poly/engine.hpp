@@ -576,7 +576,7 @@ protected:
     void* record(F&& work);
     void* record_fn(const std::function<void()>& work);
     void moe_rows(Layer& L, int il, int n, int row0 = 0);
-    void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false);
+    void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, uint8_t* buf = nullptr);
     void mind_memory();
     void follow(int written);
     void follow_loop();
@@ -839,6 +839,8 @@ protected:
     bool moe_fused_ = false;                      ///< moe_card() runs the 2-launch grouped MoE (STRATA_POLY_MOE_FUSED)
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
+    uint8_t* stage_ring_[2] = {};                 ///< staging slots (ring_[0]==stage_): round r+1's copy overlaps round r's MMQ
+    bool stage_ring_on_ = false;                  ///< the ring only pays on the NVFP4 (w4a4) expert path; gguf/swift keep one slot
     Mapped stage_map_;                            ///< VMM backing for stage_ when read() can widen it
     size_t stage_narrow_ = 0, stage_wide_ = 0, stage_cut_ = 0;
     bool stage_lent_ = false;                     ///< the expert cache has lent the staging buffer VRAM (widen_stage())
@@ -852,7 +854,7 @@ protected:
     void* up_ = nullptr;                          ///< the stream of the uploads that start before the routing
     void* ev_ahead_ = nullptr;                    ///< marks the last of them
     void* ev_free_ = nullptr;                     ///< marks a layer's last read of the staging buffer
-    void* ev_rr_ = nullptr;                       ///< marks a staging round's last MMQ, for the next round's copy
+    void* ev_rr_[2] = {};                         ///< marks a staging round's last MMQ per slot, for the round two later
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
     int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
     std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's

@@ -563,7 +563,7 @@ Engine::~Engine() {
     vmm_free(stage_map_);
     vmm_free(prompt_map_);
     for (void* p : host_allocs_) cudaFreeHost(p);
-    for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_rr_, ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_bell_})
+    for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_rr_[0], ev_rr_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_bell_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void* e : ev_row_)
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -2675,8 +2675,13 @@ void Engine::alloc() {
         } else {
             stage_ = (uint8_t*) dmalloc(stage_bytes_ + 256 + kTail, "the expert staging buffer");
         }
+        stage_ring_[0] = stage_;
+        // The ring only pays on the NVFP4 (w4a4) expert path; gguf/swift keep one slot so they do not lose cache.
+        stage_ring_on_ = !layers_.empty() && layers_[0].gu_type == 40;
+        if (stage_ring_on_)
+            stage_ring_[1] = (uint8_t*) dmalloc(stage_wide_ + 256 + kTail, "the expert staging buffer (ring)");
         for (int b = 0; b < 2; ++b) h_stage_[b] = (uint8_t*) hmalloc(chunk_bytes_, "pinned memory");
-        for (void** e : {&ev_stage_[0], &ev_stage_[1], &ev_ahead_, &ev_free_, &ev_rr_}) {
+        for (void** e : {&ev_stage_[0], &ev_stage_[1], &ev_ahead_, &ev_free_, &ev_rr_[0], &ev_rr_[1]}) {
             cudaEvent_t ev = nullptr;
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
             *e = ev;
@@ -3440,8 +3445,9 @@ void Engine::bell_serve() {
 // m experts from the mapped file into the staging buffer: gate and up of each back to back from the start, the
 // downs after them.  The two pinned buffers take turns, so the workers fill one while the other uploads.  `alone`:
 // stagers_ fill them, while the workers compute experts.
-void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone) {
+void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone, uint8_t* buf) {
     staged_il_ = -1;   // whatever the buffer held
+    if (!buf) buf = stage_;
     const size_t gu2 = 2 * L.gu_bytes, down_at = pad((size_t) m * gu2);
     const int per = (int) (chunk_bytes_ / (gu2 + L.d_bytes));
     for (int j0 = 0; j0 < m; j0 += per) {
@@ -3462,14 +3468,14 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
             else put(h + c * gu2 + j * L.d_bytes, L.exp_down + e * L.d_stride, L.d_bytes);
         };
         (alone ? *stagers_ : *workers_).run((int) (3 * c), copy);
-        ck(cudaMemcpyAsync(stage_ + (size_t) j0 * gu2, h, c * gu2, cudaMemcpyHostToDevice, cs(stream)),
+        ck(cudaMemcpyAsync(buf + (size_t) j0 * gu2, h, c * gu2, cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
-        ck(cudaMemcpyAsync(stage_ + down_at + (size_t) j0 * L.d_bytes, h + c * gu2, c * L.d_bytes,
+        ck(cudaMemcpyAsync(buf + down_at + (size_t) j0 * L.d_bytes, h + c * gu2, c * L.d_bytes,
                            cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
         ck(cudaEventRecord(left, cs(stream)), "expert staging");
     }
-    ck(cudaMemsetAsync(stage_ + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
+    ck(cudaMemsetAsync(buf + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
 }
 
 // A MoE layer for a prompt batch: the experts on the GPU, by llama.cpp's MMQ.  A row is a token and one
@@ -3822,12 +3828,18 @@ void Engine::moe_rows(Layer& L, int il, int n, int row0) {
         }
         const int from = mine && kept < 0 ? 1 : 0;
         holds = early ? 0 : kept;
-        bool first_copy = true;
         for (int turn = 0; turn < n_round; ++turn) {
             const int r = kept < 0 ? (turn + from) % n_round : turn == 0 ? kept : turn - (turn <= kept ? 1 : 0);
             const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
             const size_t down_at = pad((size_t) m * gu2);
             const int r0 = round_row_[(size_t) r], rows = round_row_[(size_t) r + 1] - r0;
+            // Two staging slots: round r uses slot r&1, so round r+1's copy runs under round r's MMQ instead of
+            // waiting it (a slot is only reused by the round two later, which waits this slot's ev_rr_).
+            // The second slot only overlaps batch (prefill) rounds; an answer's single round keeps the
+            // single-buffer path so decode is unaffected by the ring.
+            const bool ring = stage_ring_on_ && !answer;
+            const int slot = ring ? (r & 1) : 0;
+            uint8_t* buf = stage_ring_[slot];
             if (r == kept) {
                 // the buffer has it
             } else if (r == 0 && early) {
@@ -3840,18 +3852,17 @@ void Engine::moe_rows(Layer& L, int il, int n, int row0) {
                     // above, and the compute stream takes it up when it lands.  More rounds reuse the buffer, so
                     // a round's copy has to follow the round before it on the compute stream.
                     ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
-                    stage(L, group_.data() + g0, m, up_, n_cpu > 0 || answer);
+                    stage(L, group_.data() + g0, m, up_, n_cpu > 0 || answer, buf);
                     ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "expert staging");
                     ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
                 } else {
                     // The copy goes on the upload stream so it does not queue behind st_'s kernel queue; the
-                    // compute stream takes it up when it lands.  A round after the first reuses the buffer, so
-                    // it waits the round before's MMQ (ev_rr_) instead of the layer's ev_free_.
-                    ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) (first_copy ? ev_free_ : ev_rr_), 0), "expert staging");
-                    stage(L, group_.data() + g0, m, up_, n_cpu > 0 || answer);
+                    // compute stream takes it up when it lands.  A round reusing its slot waits that slot's
+                    // ev_rr_ (the MMQ two rounds back); a first use of a slot waits the layer's ev_free_.
+                    ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) (ring && r >= 2 ? ev_rr_[slot] : ev_free_), 0), "expert staging");
+                    stage(L, group_.data() + g0, m, up_, n_cpu > 0 || answer, buf);
                     ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "expert staging");
                     ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
-                    first_copy = false;
                 }
                 holds = r;
             }
@@ -3859,7 +3870,7 @@ void Engine::moe_rows(Layer& L, int il, int n, int row0) {
             if (n_st == 1) {
                 int most = 0;
                 for (int g = g0; g < g0 + m; ++g) most = std::max(most, rows_of(g));
-                mmq_->mul(stage_, gt, ff2, n_embd_, gu2, m, mq_, d_bounds + g0, iota_, rg, most, gu_, ff2, st_,
+                mmq_->mul(buf, gt, ff2, n_embd_, gu2, m, mq_, d_bounds + g0, iota_, rg, most, gu_, ff2, st_,
                           w4 ? ys_ : nullptr);
             } else {
                 const size_t roff = (size_t) (g0 - n_cached + r);
@@ -3870,7 +3881,7 @@ void Engine::moe_rows(Layer& L, int il, int n, int row0) {
                         if (cnt > 0 && staged_tile_class(cnt, st_bounds) == tc) top = std::max(top, cnt);
                     }
                     if (top > 0)
-                        mmq_->mul(stage_, gt, ff2, n_embd_, gu2, m, mq_,
+                        mmq_->mul(buf, gt, ff2, n_embd_, gu2, m, mq_,
                                   d_sb_tab + (size_t) tc * sb_row + roff, iota_, rg, top, gu_, ff2, st_,
                                   w4 ? ys_ : nullptr);
                 }
@@ -3881,7 +3892,7 @@ void Engine::moe_rows(Layer& L, int il, int n, int row0) {
             if (n_st == 1) {
                 int most = 0;
                 for (int g = g0; g < g0 + m; ++g) most = std::max(most, rows_of(g));
-                mmq_->mul(stage_ + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, d_rel + (g0 - n_cached + r),
+                mmq_->mul(buf + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, d_rel + (g0 - n_cached + r),
                           d_place + r0, rows, most, dx_, n_embd_, st_, w4 ? ys2_ : nullptr);
             } else {
                 const size_t roff = (size_t) (g0 - n_cached + r);
@@ -3892,12 +3903,12 @@ void Engine::moe_rows(Layer& L, int il, int n, int row0) {
                         if (cnt > 0 && staged_tile_class(cnt, st_bounds) == tc) top = std::max(top, cnt);
                     }
                     if (top > 0)
-                        mmq_->mul(stage_ + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_,
+                        mmq_->mul(buf + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_,
                                   d_sb_tab + (size_t) (n_st + tc) * sb_row + roff, d_place + r0, rows, top, dx_,
                                   n_embd_, st_, w4 ? ys2_ : nullptr);
                 }
             }
-            ck(cudaEventRecord((cudaEvent_t) ev_rr_, cs(st_)), "expert staging");
+            ck(cudaEventRecord((cudaEvent_t) ev_rr_[slot], cs(st_)), "expert staging");
         }
         ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
     };
