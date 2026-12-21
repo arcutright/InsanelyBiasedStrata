@@ -8,6 +8,7 @@
 #include "strata/kernels/gdn_mma_policy.hpp"
 #endif
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
 #include <cublas_v2.h>
@@ -955,6 +956,7 @@ __global__ void add_scaled_kernel(ScaledRows rows, int count, int n) {
 
 __global__ void swiglu_clamp_rows_kernel(const float* __restrict__ gate_up, float* __restrict__ out, int n,
                                          float limit) {
+    strata::kernels::pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
@@ -971,6 +973,7 @@ static_assert(sizeof(Q81Block) == 36, "q8_1 block");
 
 __global__ void swiglu_clamp_q8_rows_kernel(const float* __restrict__ gate_up, Q81Block* __restrict__ q8, int n,
                                             float limit) {
+    strata::kernels::pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
@@ -1075,6 +1078,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
         if (lane == j) mine = pw, my_id = at;
     }
     if (lane >= n_used) return;
+    if (my_id >= n_expert) my_id = 0;   // no candidate beat -inf (NaN logits): the sentinel is not an expert
     float v = mine;
     if (norm) v /= fmaxf(sum, 6.103515625e-5f);   // the floor ggml's MoE graph puts under the gate sum
     if (escale) v *= escale[my_id];
@@ -2586,14 +2590,15 @@ void add_scaled(const ScaledRows& rows, int count, int n, void* stream) {
 }
 
 void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float limit, void* stream) {
-    swiglu_clamp_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, out, n, limit);
+    strata::kernels::launch_pdl(swiglu_clamp_rows_kernel, dim3(grid(n, 256), rows), dim3(256), 0, cs(stream), gate_up,
+                                out, n, limit);
 }
 
 void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream) {
     if (rows <= 0) return;
     if (n % 32 != 0) throw std::invalid_argument("swiglu_clamp_q8_rows: requires n % 32 == 0");
-    swiglu_clamp_q8_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, static_cast<Q81Block*>(q8), n,
-                                                                                 limit);
+    strata::kernels::launch_pdl(swiglu_clamp_q8_rows_kernel, dim3(grid(n, 256), rows), dim3(256), 0, cs(stream),
+                                gate_up, static_cast<Q81Block*>(q8), n, limit);
 }
 
 void geglu(const float* gate, const float* up, float* out, int n, void* stream) {

@@ -38,6 +38,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cuda_fp8.h>
+#include <cublas_v2.h>
+#include <cstring>
 
 #include <algorithm>
 #include <cstdint>
@@ -3297,6 +3300,185 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
     small_f32<IQ4NLBlock, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+namespace {
+__constant__ float c_e4m3[256];
+bool c_e4m3_ready = false;
+
+void e4m3_table_init() {
+    if (c_e4m3_ready) return;
+    float t[256];
+    for (int b = 0; b < 256; ++b) {
+        const int e = (b >> 3) & 0xF, m = b & 7;
+        const float v = e == 0 ? (float) m / 8.f * 0.015625f : (1.f + (float) m / 8.f) * powf(2.f, (float) (e - 7));
+        t[b] = (b & 0x80) ? -v : v;
+    }
+    cudaMemcpyToSymbol(c_e4m3, t, sizeof t);
+    c_e4m3_ready = true;
+}
+
+__device__ __forceinline__ float e4m3_to_f(unsigned char b) {
+    return c_e4m3[b];
+}
+
+// E4M3 -> float without a table: a divergent constant-memory read makes 32 lanes replay 32 ways, so decode with
+// bit ops instead.  Normal (exp>0): sign | (exp+120)<<23 | man<<20 (E4M3 bias 7 -> f32 bias 127).  Exp 0 is the
+// subnormal man*2^-9 (and zero).  A select, so no lane diverges.
+__device__ __forceinline__ float e4m3_bits(unsigned b) {
+    const unsigned sign = (b & 0x80u) << 24;
+    const unsigned exp = (b >> 3) & 0xFu;
+    const unsigned man = b & 7u;
+    const float nv = __uint_as_float(sign | ((exp + 120u) << 23) | (man << 20));
+    const float sv = (float) man * 0.001953125f;
+    return (exp == 0u) ? ((b & 0x80u) ? -sv : sv) : nv;
+}
+
+// E4M3 decode (type 44): one warp per output row, the row's input split across the warp's 32 lanes and reduced
+// with shuffles (no shared memory, no block sync).  Four accumulators per lane; the row's BF16 scale at the end.
+__global__ void rowscale_fp8_kernel(const unsigned char* w, const void* sc, const float* x, float* y, int n_in,
+                                    int n_out, int ncols) {
+    const int j = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int part = threadIdx.x % 32;
+    if (j >= n_out) return;
+    for (int c = 0; c < ncols; ++c) {
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        const unsigned char* wr = w + (size_t) j * n_in;   // row j is contiguous
+        const float* xr = x + (size_t) c * n_in;
+        // Coalesced 4-byte loads: a lane takes one uint32 (four E4M3 bytes) per step, so 32 lanes cover a
+        // contiguous 128-byte span; four steps unrolled for ILP.  Decode is bit ops (e4m3_bits), no table, so the
+        // 32 lanes never replay a divergent constant read.  n_in is a multiple of 4 (callers pad to 128).
+        const uint32_t* w4 = (const uint32_t*) wr;
+        const float4* x4 = (const float4*) xr;
+        const int n4 = n_in >> 2;
+        int t = part;
+        for (; t + 128 <= n4; t += 128) {
+            const uint32_t w0 = w4[t], w1 = w4[t + 32], w2 = w4[t + 64], w3 = w4[t + 96];
+            const float4 q0 = x4[t], q1 = x4[t + 32], q2 = x4[t + 64], q3 = x4[t + 96];
+            a0 += e4m3_bits(w0 & 0xFFu) * q0.x + e4m3_bits((w0 >> 8) & 0xFFu) * q0.y
+                + e4m3_bits((w0 >> 16) & 0xFFu) * q0.z + e4m3_bits((w0 >> 24) & 0xFFu) * q0.w;
+            a1 += e4m3_bits(w1 & 0xFFu) * q1.x + e4m3_bits((w1 >> 8) & 0xFFu) * q1.y
+                + e4m3_bits((w1 >> 16) & 0xFFu) * q1.z + e4m3_bits((w1 >> 24) & 0xFFu) * q1.w;
+            a2 += e4m3_bits(w2 & 0xFFu) * q2.x + e4m3_bits((w2 >> 8) & 0xFFu) * q2.y
+                + e4m3_bits((w2 >> 16) & 0xFFu) * q2.z + e4m3_bits((w2 >> 24) & 0xFFu) * q2.w;
+            a3 += e4m3_bits(w3 & 0xFFu) * q3.x + e4m3_bits((w3 >> 8) & 0xFFu) * q3.y
+                + e4m3_bits((w3 >> 16) & 0xFFu) * q3.z + e4m3_bits((w3 >> 24) & 0xFFu) * q3.w;
+        }
+        for (; t < n4; t += 32) {
+            const uint32_t w0 = w4[t];
+            const float4 q0 = x4[t];
+            a0 += e4m3_bits(w0 & 0xFFu) * q0.x + e4m3_bits((w0 >> 8) & 0xFFu) * q0.y
+                + e4m3_bits((w0 >> 16) & 0xFFu) * q0.z + e4m3_bits((w0 >> 24) & 0xFFu) * q0.w;
+        }
+        float s = (a0 + a1) + (a2 + a3);
+        for (int k = 16; k; k >>= 1) s += __shfl_down_sync(0xffffffffu, s, k);
+        if (part == 0) {
+            uint32_t u = (uint32_t) ((const uint16_t*) sc)[j] << 16;
+            float r;
+            std::memcpy(&r, &u, sizeof r);
+            y[(size_t) c * n_out + j] = s * r;
+        }
+    }
+}
+
+// int8 decode (type 24): the activations arrive pre-quantized to int8 (per-tensor amax/127), so the dot is a
+// chain of __dp4a byte dots — basalt's i8row chain with d_w 1.  One warp per output row, shuffle reduction.
+// The result is the row's FP32 scale times the activation's amax/127.  n_in a multiple of 128 so each lane's
+// slice is 4-byte aligned.
+__global__ void rowscale_i8_kernel(const signed char* w, const void* sc, const signed char* xq, unsigned int* amax,
+                                   float* y, int n_in, int n_out, int ncols) {
+    const int j = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int part = threadIdx.x % 32;
+    if (j >= n_out) return;
+    const float xs = __uint_as_float(*amax) / 127.f;
+    for (int c = 0; c < ncols; ++c) {
+        int a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        const signed char* wr = w + (size_t) j * n_in;
+        const signed char* xr = xq + (size_t) c * n_in;
+        // Coalesced: a lane takes 4-byte chunk `part`, then +32, ... so each unroll step's 32 lanes cover one
+        // contiguous 128-byte span of the row instead of 32 slices strided q bytes apart.  Four accumulators
+        // keep the dp4a chain independent.  n_in is a multiple of 4 (the caller pads to 128).
+        const int q4 = n_in / 4;
+        int t = part;
+        for (; t + 96 < q4; t += 128) {
+            a0 = STRATA_DP4A(*(const int*) (wr + t * 4), *(const int*) (xr + t * 4), a0);
+            a1 = STRATA_DP4A(*(const int*) (wr + (t + 32) * 4), *(const int*) (xr + (t + 32) * 4), a1);
+            a2 = STRATA_DP4A(*(const int*) (wr + (t + 64) * 4), *(const int*) (xr + (t + 64) * 4), a2);
+            a3 = STRATA_DP4A(*(const int*) (wr + (t + 96) * 4), *(const int*) (xr + (t + 96) * 4), a3);
+        }
+        for (; t < q4; t += 32) a0 = STRATA_DP4A(*(const int*) (wr + t * 4), *(const int*) (xr + t * 4), a0);
+        int s = (a0 + a1) + (a2 + a3);
+        for (int k = 16; k; k >>= 1) s += __shfl_down_sync(0xffffffffu, s, k);
+        if (part == 0) y[(size_t) c * n_out + j] = (float) s * ((const float*) sc)[j] * xs;
+    }
+}
+}  // namespace
+
+void native_mmvq_rowscale(int t, const void* w, const void* sc, float zero, const float* x, float* y, int n_in,
+                          int n_out, int ncols, void* stream) {
+    (void) zero;
+    (void) t;
+    e4m3_table_init();
+    rowscale_fp8_kernel<<<dim3((unsigned) ((n_out + 7) / 8)), dim3(256), 0, (cudaStream_t) stream>>>(
+        (const unsigned char*) w, sc, x, y, n_in, n_out, ncols);
+}
+
+void native_mmvq_rowscale_i8(const void* w, const void* sc, const signed char* xq, unsigned int* amax, float* y,
+                             int n_in, int n_out, int ncols, void* stream) {
+    rowscale_i8_kernel<<<dim3((unsigned) ((n_out + 7) / 8)), dim3(256), 0, (cudaStream_t) stream>>>(
+        (const signed char*) w, sc, xq, amax, y, n_in, n_out, ncols);
+}
+
+// Per-tensor quantize of the prompt's activations to the weight's type (int8 at amax/127, E4M3 at amax/448).
+__global__ void amax_rowscale_kernel(const float* x, int n, unsigned int* amax) {
+    atomicMax(amax, __float_as_uint(fabsf(x[blockIdx.x * blockDim.x + threadIdx.x])));
+}
+__global__ void quantize_i8_kernel(const float* x, int n, const unsigned int* amax, signed char* out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (signed char) __float2int_rn(x[i] * (127.f / __uint_as_float(*amax)));
+}
+__global__ void quantize_fp8_kernel(const float* x, int n, const unsigned int* amax, unsigned char* out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (unsigned char) __nv_fp8_e4m3(x[i] * (448.f / __uint_as_float(*amax)));
+}
+__global__ void rowscale_epilogue_kernel(const float* y, const void* sc, const unsigned int* amax, int n_out, int ncols,
+                                         int type) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n_out) return;
+    float r;
+    if (type == 44) {
+        uint32_t u = (uint32_t) ((const uint16_t*) sc)[j] << 16;
+        std::memcpy(&r, &u, sizeof r);
+        r *= __uint_as_float(*amax) / 448.f;
+    } else {
+        r = ((const float*) sc)[j] * (__uint_as_float(*amax) / 127.f);
+    }
+    for (int c = 0; c < ncols; ++c) ((float*) y)[(size_t) c * n_out + j] *= r;
+}
+
+void native_quantize_rowscale(const float* x, int n, int type, void* out, unsigned int* amax, void* stream) {
+    cudaMemsetAsync(amax, 0, 4, (cudaStream_t) stream);
+    const int g = (n + 255) / 256;
+    amax_rowscale_kernel<<<g, 256, 0, (cudaStream_t) stream>>>(x, n, amax);
+    if (type == 44)
+        quantize_fp8_kernel<<<g, 256, 0, (cudaStream_t) stream>>>(x, n, amax, (unsigned char*) out);
+    else
+        quantize_i8_kernel<<<g, 256, 0, (cudaStream_t) stream>>>(x, n, amax, (signed char*) out);
+}
+
+void native_rowscale_epilogue(float* y, const void* sc, const unsigned int* amax, int type, int n_out, int ncols,
+                              void* stream) {
+    rowscale_epilogue_kernel<<<(unsigned) ((n_out + 255) / 256), 256, 0, (cudaStream_t) stream>>>(y, sc, amax, n_out,
+                                                                                                  ncols, type);
+}
+
+// y [n_out, ncols] = w [n_out, n_in] (row-major, so col-major transposed) x xq [n_in, ncols].
+void native_qgemm(void* handle, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols) {
+    cublasHandle_t h = (cublasHandle_t) handle;
+    static const float one = 1.f, zero = 0.f;
+    const cudaDataType_t ab = type == 44 ? CUDA_R_8F_E4M3 : CUDA_R_8I;
+    cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, ncols, n_in, &one, w, ab, n_in, xq, ab, n_in, &zero, y,
+                 CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {

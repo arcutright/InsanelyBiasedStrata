@@ -173,6 +173,22 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
+/// The pack's row-scaled matrices, decode: 44 (E4M3 codes, BF16 row scale) reads float activations through the
+/// constant-memory E4M3 table; 24 goes through native_mmvq_rowscale_i8 with pre-quantized int8 activations.
+/// x is [ncols][n_in] floats, y [ncols][n_out]; each output row times its row's scale.
+void native_mmvq_rowscale(int ggml_type, const void* weights, const void* scales, float zero, const float* x,
+                          float* y, int n_in, int n_out, int ncols, void* stream);
+/// Decode of type 24 over int8-quantized activations (per-tensor amax/127, from native_quantize_rowscale):
+/// __dp4a byte dots, then the row's FP32 scale times amax/127.  n_in a multiple of 64.
+void native_mmvq_rowscale_i8(const void* weights, const void* scales, const signed char* xq, unsigned int* amax,
+                             float* y, int n_in, int n_out, int ncols, void* stream);
+/// Prompt path: quantize x to the weight's packed type (per-tensor), GEMM on cublas, then the row-scale
+/// epilogue (row scale times the activation's amax/127 or amax/448).  amax is a 4-byte device scratch.
+void native_quantize_rowscale(const float* x, int n, int ggml_type, void* out, unsigned int* amax, void* stream);
+void native_rowscale_epilogue(float* y, const void* scales, const unsigned int* amax, int ggml_type, int n_out,
+                              int ncols, void* stream);
+void native_qgemm(void* cublas_handle, int ggml_type, const void* w, const void* xq, float* y, int n_in, int n_out,
+                  int ncols);
 /// S26 STRATA_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / input, in ONE launch,
 /// bitwise the two calls; w2 has n_out2 rows (0: n_out). Returns false (nothing launched) where that is not the case
 /// (Q8_0, 2-8 columns only).

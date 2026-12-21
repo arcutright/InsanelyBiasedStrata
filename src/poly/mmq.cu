@@ -13,6 +13,14 @@
 #include <stdexcept>
 #include <string>
 
+// mmq_nvfp4_w4a4.cu (the one unit built for 12xa): FP4 x FP4 and its activation quantizer, if this card runs it
+namespace strata::prefill::mmq {
+bool w4a4_available();
+void run_nvfp4_w4a4(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s);
+void quantize_nvfp4_w4a4(const float* x, const int32_t* ids, void* xq, float* yscale, bool aligned, int64_t cols,
+                         int64_t ld, int64_t rows, int64_t padded, cudaStream_t s);
+}  // namespace strata::prefill::mmq
+
 namespace strata::poly {
 namespace {
 
@@ -102,16 +110,40 @@ size_t Mmq::q8_bytes(int64_t rows, int64_t cols) {
     return (size_t) rows * (size_t) (pad512(cols) / QK8_1_MMQ) * sizeof(block_q8_1_mmq) + 128 * sizeof(block_q8_1_mmq);
 }
 
+size_t Mmq::fp4_bytes(int64_t rows, int64_t cols) {
+    return (size_t) rows * (size_t) (pad512(cols) / QK_FP4_MMQ) * sizeof(block_fp4_mmq) + 128 * sizeof(block_q8_1_mmq);
+}
+
+bool Mmq::w4a4() {
+#if defined(GGML_USE_HIP)
+    return false;
+#elif defined(STRATA_W4A4) && !STRATA_W4A4
+    return false;   // bisect: force the pre-w4a4 path
+#else
+    static const bool on = strata::prefill::mmq::w4a4_available();
+    return on;
+#endif
+}
+
+bool Mmq::w4a4(int64_t rows) {
+    return w4a4() && rows >= 4;   // prefill batches take FP4; a decode row stays Q8_1
+}
+
 void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int type, int64_t cols, int64_t ld, int64_t rows,
-                   void* stream) {
+                   void* stream, float* yscale) {
     if (rows <= 0) return;
     const ggml_type t = (ggml_type) type;
     // On Blackwell llama.cpp's MXFP4 tiles take the rows as FP4 blocks, half the bytes of Q8_1's (mmq.cu's
-    // use_native_fp4); the rows of another type, or another card, are Q8_1.
+    // use_native_fp4); the rows of another type, or another card, are Q8_1.  NVFP4 takes FP4 rows only when the
+    // card runs the FP4 MMA (w4a4), whose product multiplies them and scales the dst by yscale.
     if (t == GGML_TYPE_MXFP4 && blackwell_mma_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         const bool aligned = (uintptr_t) x % 32 == 0 && ((size_t) ld * sizeof(float)) % 32 == 0;
         quantize_mmq_fp4_cuda(x, ids, xq, nullptr, t, aligned, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
                               (cudaStream_t) stream);
+    } else if (t == GGML_TYPE_NVFP4 && w4a4(rows)) {
+        const bool aligned = (uintptr_t) x % 32 == 0 && ((size_t) ld * sizeof(float)) % 32 == 0;
+        strata::prefill::mmq::quantize_nvfp4_w4a4(x, ids, xq, yscale, aligned, cols, ld, rows, pad512(cols),
+                                                  (cudaStream_t) stream);
     } else {
         quantize_mmq_q8_1_cuda(x, ids, xq, t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
                                (cudaStream_t) stream);
@@ -121,13 +153,20 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int type, int64
 
 void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
               const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
-              int64_t ld_dst, void* stream) {
+              int64_t ld_dst, void* stream, const float* y_scale) {
     if (n <= 0 || max_rows <= 0) return;
     const ggml_type t = (ggml_type) type;
     const mmq_args a = args_of(w, t, w_rows, w_cols, stride, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst);
 
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
+    if (t == GGML_TYPE_NVFP4 && w4a4(max_rows)) {
+        mmq_args fa = a;
+        fa.y_scale = y_scale;
+        strata::prefill::mmq::run_nvfp4_w4a4(ctx, fa, s);
+        ck("mmq product");
+        return;
+    }
     switch (t) {
 #define X(T) case GGML_TYPE_##T: mul_mat_q_case<GGML_TYPE_##T>(ctx, a, s); break;
         STRATA_POLY_MMQ_TYPES(X)

@@ -123,6 +123,7 @@ struct Dev {
     void* p = nullptr;
     uint32_t type = 0;
     int n_in = 0, n_out = 0;
+    void* scales = nullptr;   // row-scaled quantized types (44, 24): one scale per output row, beside the codes
 };
 
 /// What a layer has in every architecture.  Its attention's weights, and a dense FFN's, are the architecture's.
@@ -746,6 +747,7 @@ protected:
     int asked_reserve_mib_ = -1; ///< Options::vram_reserve_mib as load() got it
     int reserve_mib_ = 0;        ///< what the cache was sized to leave free
     bool ram_tight_ = false;     ///< the machine's RAM is within 4 GiB of the model's files (fill_expert_cache())
+    bool slots_dirty_ = true;    ///< a swap/shrink moved slots; moe_card() must re-scan until cleared
     int minds_ = 0;              ///< mind_vram()'s calls
     int full_cached_ = 0;        ///< the cache as load() filled it: its experts and their bytes
     size_t full_bytes_ = 0;
@@ -801,7 +803,20 @@ protected:
     float *gu_ = nullptr, *hx_ = nullptr, *dx_ = nullptr;   ///< the rows' gate|up, hidden and down values
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
+    void* qrs_ = nullptr;                                   ///< lin()'s row-scaled prompt activations, packed
+    size_t qrs_cap_ = 0;                                    ///< its capacity in bytes
+    unsigned int* amax_ = nullptr;                          ///< and the per-tensor amax that quantized them
     size_t mq_bytes_ = 0, mq2_bytes_ = 0, mqx_bytes_ = 0;   ///< their sizes (zeroed again when a lent prompt is taken back)
+    float* ys_ = nullptr;                                   ///< moe_rows()' per-row activation scales (w4a4 NVFP4):
+    float* ys2_ = nullptr;                                   ///< gate/up's and down's, rr floats each
+    int32_t* tp_start_ = nullptr;                            ///< moe_card()'s tile plan: per-expert row bounds,
+    int32_t* tp_tok_ = nullptr;                              ///< entry token rows, entry output rows
+    int32_t* tp_dst_ = nullptr;
+    unsigned long long* tp_ptr_ = nullptr;                   ///< per-expert blob pointers
+    unsigned long long* tp_dbg_ = nullptr;                   ///< TILE_PTRDBG: per-row ptr capture
+    uint16_t* tp_h_ = nullptr;                               ///< the tile path's f16 activations and H
+    uint16_t* tp_x_ = nullptr;
+    size_t tp_cap_ = 0;                                      ///< its rows' capacity
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
     int32_t* d_ids_ = nullptr;                    ///< a batch's experts and weights when it routes on the card

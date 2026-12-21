@@ -404,6 +404,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/kernels/cuda/s2_expert_grouped.cu
                           src/kernels/cuda/shared_expert.cu
                           src/kernels/cuda/gr.cu
+                          src/kernels/cuda/expert_tile.cu
                           src/kernels/cuda/gdn.cu
                           src/kernels/cuda/qsa.cu
                           src/kernels/cuda/elementwise.cu
@@ -2065,6 +2066,8 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     target_link_libraries(strata_gdn_mma PRIVATE ${_strata_gpu_runtime_target})
     target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_GDN_MMA=1)
     target_link_libraries(strata_poly_mmq PUBLIC strata_gdn_mma)
+    # the FP4 x FP4 NVFP4 product (strata::prefill::mmq::run_nvfp4_w4a4) for the prompt's routed experts
+    target_link_libraries(strata_poly_mmq PUBLIC strata_mmq_w4a4)
   endif()
   # STRATA_POLY_MMQ_TAB: the pointer-table kernels (src/prefill/moe_mmq_tab.cuh) for the types above but MXFP4, one
   # TU each as for strata_mmq, under the same fingerprint of mmq.cuh
